@@ -118,6 +118,8 @@ services:
       context: ../frontend
       dockerfile: Dockerfile
     restart: unless-stopped
+    ports:
+      - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-3010}:3000"
     environment:
       NODE_ENV: production
       INTERNAL_API_URL: http://backend:8000
@@ -134,8 +136,12 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Caddy không bật mặc định: Nginx trên host đang giữ port 80/443 (flow.aetrading.vn,
+  # hub-3d.aetrading.vn, ...) và đã cấu hình SSL cho tool-veo3.aetrading.vn.
+  # Bật bằng: docker compose --profile caddy up -d caddy
   caddy:
     image: caddy:2-alpine
+    profiles: ["caddy"]
     restart: unless-stopped
     ports:
       - "80:80"
