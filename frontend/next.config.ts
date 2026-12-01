@@ -1,6 +1,8 @@
 import type { NextConfig } from "next";
 
-const internalApi = process.env.INTERNAL_API_URL || "http://127.0.0.1:8010";
+// In Docker the API is reachable at http://backend:8000 (compose service name).
+// Running locally outside Docker, override with INTERNAL_API_URL=http://127.0.0.1:8010.
+const internalApi = process.env.INTERNAL_API_URL || "http://backend:8000";
 
 const nextConfig: NextConfig = {
   output: "standalone",
@@ -15,4 +17,3 @@ const nextConfig: NextConfig = {
 };
 
 export default nextConfig;
-
