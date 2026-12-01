@@ -182,6 +182,12 @@ def normalize_clip_segment(
         *audio_map_args,
         "-c:v",
         "libx264",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
         "-preset",
         settings.ffmpeg_preset,
         "-crf",
@@ -209,8 +215,8 @@ def normalize_clip_segment(
 #: lays an identical gentle grade over every frame so the finished video reads as
 #: one consistent look instead of visibly different tones cutting between scenes.
 COLOR_GRADE_FILTER = (
-    "eq=contrast=1.03:saturation=1.05,"
-    "colorbalance=rs=0.02:gs=0.0:bs=-0.02:rm=0.015:gm=0.0:bm=-0.015:rh=0.01:gh=0.0:bh=-0.01"
+    "eq=brightness=0.015:contrast=1.0:saturation=1.0,"
+    "colorbalance=rs=0.0:gs=0.0:bs=0.0:rm=0.0:gm=0.0:bm=0.0:rh=0.0:gh=0.0:bh=0.0"
 )
 
 

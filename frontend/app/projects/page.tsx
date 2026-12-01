@@ -17,7 +17,8 @@ export default function ProjectsPage() {
   const [topic, setTopic] = useState("");
   const [language, setLanguage] = useState("vi-VN");
   const [scriptMode, setScriptMode] = useState<"ai_presenter" | "literal">("ai_presenter");
-  const [videoStyleMode, setVideoStyleMode] = useState<"presenter" | "deep_work">("presenter");
+  const [videoStyleMode, setVideoStyleMode] = useState<"presenter" | "deep_work" | "multi_conversation">("presenter");
+  const [conversationCharIds, setConversationCharIds] = useState<string[]>([]);
   const [voiceMode, setVoiceMode] = useState<"ai_generated" | "external_tts" | "silent">("ai_generated");
   const [voiceDescription, setVoiceDescription] = useState("Giọng tiếng Việt tự nhiên, rõ ràng, phát âm chuẩn; tốc độ vừa phải.");
   const [goalDescription, setGoalDescription] = useState("");
@@ -81,6 +82,14 @@ export default function ProjectsPage() {
     if (videoMatch) setVideoModel(videoMatch.id);
   }
 
+  function toggleConversationChar(id: string) {
+    setConversationCharIds((prev) => {
+      if (prev.includes(id)) return prev.filter((item) => item !== id);
+      if (prev.length >= 3) return prev;
+      return [...prev, id];
+    });
+  }
+
   const createMutation = useMutation({
     mutationFn: () =>
       apiFetch<Project>("/projects", {
@@ -90,16 +99,26 @@ export default function ProjectsPage() {
           topic: topic.trim(),
           language,
           voice_mode: videoStyleMode === "deep_work" ? "silent" : voiceMode,
-          global_rules: videoStyleMode === "deep_work"
-            ? "[DEEP_WORK_MODE] Maintain consistent character identity and the exact reference set; silent focused-work performance, no narration, dialogue, captions, or music."
-            : undefined,
+          global_rules:
+            videoStyleMode === "deep_work"
+              ? "[DEEP_WORK_MODE] Maintain consistent character identity and the exact reference set; silent focused-work performance, no narration, dialogue, captions, or music."
+              : videoStyleMode === "multi_conversation"
+                ? "[MULTI_CHAR_DIALOGUE] Maintain consistent identities for all seated speakers, exact color grading, white balance, exposure, lighting, and smooth natural gestures across all scenes. Static camera on conversation. No background music unless requested."
+                : undefined,
           script_mode: scriptMode,
           voice_description: voiceDescription,
           goal_description: goalDescription.trim(),
           target_duration_seconds: durationSec,
           aspect_ratio: aspect,
           visual_style: visualStyle,
-          default_character_id: charId || null,
+          default_character_id:
+            videoStyleMode === "multi_conversation"
+              ? conversationCharIds[0] || charId || null
+              : charId || null,
+          conversation_character_ids:
+            videoStyleMode === "multi_conversation" && conversationCharIds.length >= 2
+              ? conversationCharIds
+              : undefined,
           default_background_id: bgId || null,
           image_model: imageModel.trim(),
           video_model: videoModel.trim(),
@@ -173,8 +192,50 @@ export default function ProjectsPage() {
             <select value={videoStyleMode} onChange={(e) => setVideoStyleMode(e.target.value as typeof videoStyleMode)} className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900">
               <option value="presenter">Thuyết trình / diễn xuất theo kịch bản</option>
               <option value="deep_work">Deep work — im lặng tập trung làm việc</option>
+              <option value="multi_conversation">2–3 nhân vật ngồi nói chuyện (Đối thoại / Podcast)</option>
             </select>
             {videoStyleMode === "deep_work" && <p className="mt-1 text-xs text-slate-500">Nhân vật làm việc yên lặng, thỉnh thoảng đổi nét mặt nhẹ rồi tập trung lại; không thoại, không thêm đạo cụ.</p>}
+            {videoStyleMode === "multi_conversation" && (
+              <div className="mt-2 rounded-xl border border-green-200 bg-green-50/50 p-3 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-700">Chọn 2–3 nhân vật ngồi trò chuyện</span>
+                  <span className={cn("font-medium", conversationCharIds.length >= 2 ? "text-green-700" : "text-amber-700")}>
+                    Đã chọn {conversationCharIds.length}/3
+                  </span>
+                </div>
+                {(charsQuery.data || []).length === 0 ? (
+                  <p className="text-xs text-slate-500">Chưa có nhân vật nào. Hãy tạo nhân vật ở mục Nhân vật trước, hoặc AI sẽ tự dùng tên mặc định.</p>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(charsQuery.data || []).map((c) => {
+                      const selected = conversationCharIds.includes(c.id);
+                      const disabled = !selected && conversationCharIds.length >= 3;
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => toggleConversationChar(c.id)}
+                          className={cn(
+                            "rounded-lg border px-2.5 py-1 text-xs transition",
+                            selected
+                              ? "border-green-600 bg-green-600 text-white font-medium"
+                              : disabled
+                                ? "border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed"
+                                : "border-slate-200 bg-white text-slate-700 hover:border-green-400"
+                          )}
+                        >
+                          {c.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                <p className="text-[11px] text-slate-500">
+                  Các nhân vật đã chọn sẽ ngồi cùng khung hình, đối thoại tự nhiên theo lượt, giữ nguyên màu sắc và hành động mượt mà.
+                </p>
+              </div>
+            )}
           </div>
 
           <div>

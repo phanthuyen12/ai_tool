@@ -106,6 +106,39 @@ def merge_locked_layers(
     return merged
 
 
+def _extract_dialogue_speakers(dialogue: str) -> list[str]:
+    lines = [
+        line.strip()
+        for line in (dialogue or "").splitlines()
+        if re.match(r"^[\wÀ-ỹ][\wÀ-ỹ .'-]{0,40}\s*[:：]\s*.+$", line.strip())
+    ]
+    return list(dict.fromkeys(
+        re.split(r"\s*[:：]\s*", line, maxsplit=1)[0].strip()
+        for line in lines
+    ))
+
+
+def _format_name_list(names: list[str]) -> str:
+    if len(names) <= 1:
+        return names[0] if names else ""
+    if len(names) == 2:
+        return f"{names[0]} and {names[1]}"
+    return ", ".join(names[:-1]) + f", and {names[-1]}"
+
+
+def _resolve_conversation_participants(project: Project, dialogue_speakers: list[str]) -> list[str]:
+    """Return 2-3 participant names when in multi-character conversation mode or multi-speaker dialogue."""
+    if 2 <= len(dialogue_speakers) <= 3:
+        return dialogue_speakers
+    cfg = project.timeline_config_json or {}
+    cfg_names = [str(n).strip() for n in (cfg.get("conversation_character_names") or []) if str(n).strip()]
+    if 2 <= len(cfg_names) <= 3:
+        return cfg_names
+    if "[MULTI_CHAR_DIALOGUE]" in (project.global_rules or "") or cfg.get("conversation_mode"):
+        return cfg_names[:3] if len(cfg_names) >= 2 else ["Speaker 1", "Speaker 2"]
+    return []
+
+
 def build_image_prompt_layers(
     *,
     scene: Scene,
@@ -122,35 +155,56 @@ def build_image_prompt_layers(
     """Build Prompt A (Image Generation) with 8 configurable layers."""
     aspect_text = ASPECT_LABELS.get(project.aspect_ratio, project.aspect_ratio)
     style_text = project.visual_style or "photorealistic"
+    dialogue_speakers = _extract_dialogue_speakers(scene.dialogue or "")
+    participants = _resolve_conversation_participants(project, dialogue_speakers)
+    is_multi_person_dialogue = 2 <= len(participants) <= 3
+    participants_text = _format_name_list(participants)
 
     if is_master_scene:
         continuity = (
-            "Establish this frame as the Master Visual Reference using the provided character and "
-            "background reference images. Blend lighting, shadows, and perspective seamlessly."
+            "Establish this frame as the Master Visual & Color Reference using the provided character and "
+            "background reference images. Lock neutral-balanced studio color grading, white balance, exposure, "
+            "contrast, and natural skin tones as the exact color baseline for all subsequent scenes. "
+            "Blend lighting, shadows, and perspective seamlessly."
         )
     elif master_character_differs:
         continuity = (
             f"Use the approved Master Image to preserve the exact office layout, lighting, color grading, "
-            f"and camera perspective, while placing the newly referenced character accurately for Scene {scene.scene_index:02d}. "
+            f"white balance, color temperature, exposure, contrast, and camera perspective, while placing the newly "
+            f"referenced character accurately for Scene {scene.scene_index:02d} with zero color shift. "
             "Do not recreate or alter the room environment."
         )
     else:
         prev_clause = (
-            " Also stay visually consistent with the previous approved scene frame."
+            " Also stay visually and color-consistent with the previous approved scene frame."
             if has_prev_scene
             else ""
         )
         continuity = (
-            "Use the approved master image as the primary continuity reference. "
+            "Use the approved master image as the primary continuity reference for both visual identity and color. "
+            "Strictly preserve the exact color grading, white balance, color temperature, exposure, contrast, "
+            "saturation, and natural skin tones of the master image with zero color shift. "
             "Maintain the same character appearance, same workstation, same office layout, "
             "same lighting and matching camera angle. "
             f"Only modify the character's pose according to Scene {scene.scene_index:02d} requirements. "
             f"Do not recreate the environment.{prev_clause}"
         )
 
-    neg_parts = ["No extra people", "no style shift", "no text overlay", "no watermark", "no distorted anatomy"]
-    if char_rule and char_rule.no_extra_characters:
+    neg_parts = [
+        "No extra people",
+        "no style shift",
+        "no color shift",
+        "no white balance or exposure drift",
+        "no text overlay",
+        "no watermark",
+        "no distorted anatomy",
+        "no extra fingers or deformed hands",
+        "no unnatural posture",
+    ]
+    if char_rule and char_rule.no_extra_characters and not is_multi_person_dialogue:
         neg_parts[0] = "Strictly single presenter only, no extra characters"
+    elif is_multi_person_dialogue:
+        neg_parts[0] = f"Show exactly the {len(participants)} seated conversation participants: {participants_text}"
     bg_rules = (background.preservation_rules_json if background else {}) or {}
     if bg_rules.get("no_extra_objects", True):
         neg_parts.append("no unnecessary added objects")
@@ -164,7 +218,12 @@ def build_image_prompt_layers(
         "background_rules": format_background_rules(background),
         "scene_description": (
             f"Scene {scene.scene_index:02d} ({scene.title}): "
-            f"{scene.character_action or 'Presenter positioned calmly facing the camera.'}"
+            + (
+                f"Show {participants_text} seated comfortably together in the same frame, facing and interacting with one another naturally for a conversation. "
+                if is_multi_person_dialogue
+                else ""
+            )
+            + f"{scene.character_action or 'Presenter positioned calmly facing the camera.'}"
         ),
         "continuity_instructions": continuity,
         "dialogue": "",  # Image prompt carries visual mood; spoken words live in Video Prompt B
@@ -192,26 +251,41 @@ def build_video_prompt_layers(
         or (character.voice_style if character else "clear natural presenter voice")
     )
     clean_dialogue = (scene.dialogue or "").strip()
+    speaker_names = _extract_dialogue_speakers(clean_dialogue)
+    participants = _resolve_conversation_participants(project, speaker_names)
+    is_multi_person_dialogue = 2 <= len(participants) <= 3
+    participants_text = _format_name_list(participants)
     deep_work_mode = "[DEEP_WORK_MODE]" in (project.global_rules or "")
 
     if deep_work_mode:
         dialogue_layer = (
-            "Completely silent deep-work performance: no speech, narration, lip movement, captions, or music. "
-            "The person quietly works at the existing workstation, eyes focused on the existing task/screen, "
-            "typing or using only objects already visible in the reference. Maintain concentration for most of the clip. "
-            "Occasionally show one very subtle, believable expression change (brief thought, mild concern, tiny satisfied look), "
-            "then naturally return to focused work. No exaggerated acting, repeated gestures, or new actions/objects."
+            "Completely silent performance: no speech, narration, lip movement, captions, or music. "
+            "Follow the scene's physical action description exactly and perform every described action in order; "
+            "silence does not mean stillness. Show clear, natural body movement and facial reactions, and do not "
+            "remain seated motionless or substitute generic typing/focused-work behavior unless the scene explicitly asks for it. "
+            "Use only objects already visible in the reference; do not invent new props or actions."
         )
     elif project.voice_mode == "ai_generated" and clean_dialogue:
-        dialogue_layer = (
-            f"The character speaks ONLY in {lang_label} with a {voice_desc}. "
-            f"Keep every spoken word in {lang_label}; do not switch languages, translate, paraphrase, or add extra speech. "
-            "Speak the quoted dialogue for this scene exactly once, as a complete, self-contained line - start and finish "
-            "it naturally within this clip. Continue the topic without repeating the previous scene, but do not recap, "
-            "replay, or duplicate any line, and do not add a greeting or closing unless it is in the quote. "
-            "Accurate lip synchronization to the exact dialogue, natural blinking, and subtle realistic gestures.\n"
-            f'Spoken dialogue:\n"{clean_dialogue}"'
-        )
+        if is_multi_person_dialogue:
+            dialogue_layer = (
+                f"Create a natural {len(participants)}-person seated conversation in {lang_label}. "
+                f"The {len(participants)} visible seated speakers are {participants_text}; keep each voice distinct "
+                "and assign each line only to the speaker named before its colon. Use natural turn-taking, eye contact "
+                "between speakers, accurate lip sync for the current speaker, and show the other seated listener(s) "
+                "reacting quietly with subtle nods or expressions. Do not invent, omit, reorder, or repeat any words. "
+                "Speak the lines exactly once in this continuous shot.\n"
+                f"Dialogue:\n{clean_dialogue}"
+            )
+        else:
+            dialogue_layer = (
+                f"The character speaks ONLY in {lang_label} with a {voice_desc}. "
+                f"Keep every spoken word in {lang_label}; do not switch languages, translate, paraphrase, or add extra speech. "
+                "Speak the quoted dialogue for this scene exactly once, as a complete, self-contained line - start and finish "
+                "it naturally within this clip. Continue the topic without repeating the previous scene, but do not recap, "
+                "replay, or duplicate any line, and do not add a greeting or closing unless it is in the quote. "
+                "Accurate lip synchronization to the exact dialogue, natural blinking, and subtle realistic gestures.\n"
+                f'Spoken dialogue:\n"{clean_dialogue}"'
+            )
     elif project.voice_mode == "silent":
         dialogue_layer = (
             "No spoken dialogue anywhere in this clip, no narration, no captions, ambient room tone only. "
@@ -224,7 +298,21 @@ def build_video_prompt_layers(
             "no spoken dialogue, ambient room tone only."
         )
 
-    neg_parts = ["no scene transitions", "no sudden camera cuts", "no extra characters", "no appearance drift between scenes"]
+    neg_parts = [
+        "no scene transitions",
+        "no sudden camera cuts",
+        "no extra characters",
+        "no appearance drift between scenes",
+        "no color shift",
+        "no white balance or exposure flicker",
+        "no erratic or jerky motion",
+        "no distorted hands or extra fingers",
+        "no morphing objects or limbs",
+        "no unnatural physics",
+    ]
+    if is_multi_person_dialogue:
+        neg_parts = [item for item in neg_parts if item != "no extra characters"]
+        neg_parts.append(f"show only the {len(participants)} named conversation speakers; no additional people")
     if (char_rule is None or char_rule.no_auto_bgm) and "no background music" not in project.global_rules.lower():
         neg_parts.append("no background music")
     if project.voice_mode == "ai_generated" and clean_dialogue:
@@ -236,6 +324,11 @@ def build_video_prompt_layers(
         if static_cam
         else f"{scene.camera_motion or 'Subtle steady framing'}, continuous {scene.planned_duration_sec:.0f}s shot."
     )
+    color_lock_clause = (
+        " Color & tone lock: strictly match the exact color grading, white balance, color temperature, exposure, "
+        "contrast, saturation, and skin tones of the supplied opening frame and approved master image from first "
+        "frame to last frame — no auto-exposure shifts, no warming/cooling tint drift, no saturation jumps."
+    )
     continuity_text = (
         "Veo R2V reference hierarchy: image 1 is the exact opening frame for this scene; remaining images are appearance/style anchors only. "
         "Keep the same presenter face, age, hair, clothing, and the same room/set as the approved master. "
@@ -243,6 +336,22 @@ def build_video_prompt_layers(
         "Use one continuous shot with the same framing and lighting. Speak the current scene's quoted line once only; never repeat or recap prior dialogue."
         if "veo" in (project.video_model or "").lower() and "r2v" in (project.video_model or "").lower()
         else "Preserve the original character appearance, clothing, background layout, camera position, and lighting as closely as possible throughout the clip."
+    ) + color_lock_clause
+    if is_multi_person_dialogue:
+        continuity_text += (
+            f" Show all {len(participants)} seated participants ({participants_text}) together in the same scene; "
+            "keep their seating positions and distinct appearances fixed and do not merge, swap, or drop any character."
+        )
+
+    motion_stability_clause = (
+        " Motion stability: perform only smooth, physically plausible, unhurried movements; maintain anatomically "
+        "accurate hands, fingers, limbs, and natural posture; keep hands and props naturally grounded with no "
+        "sudden jerks, teleporting objects, or morphing."
+    )
+    action_performance_clause = (
+        " Action performance: the scene description is the movement script. Visibly perform its actions in the stated order "
+        "with clear changes in pose, hands, gaze, and facial expression; do not hold one static seated pose or replace "
+        "the described sequence with generic working/typing. Keep the camera fixed if requested, while the subject remains active."
     )
 
     generated = {
@@ -251,13 +360,20 @@ def build_video_prompt_layers(
             f"{project.global_rules.strip()}"
         ).strip(),
         "character_rules": format_character_rules(character, char_rule),
-        "background_rules": "Preserve the exact background environment, workstation, lighting, and framing from the reference image.",
+        "background_rules": (
+            "Preserve the exact background environment, workstation, lighting, color grading, white balance, "
+            "exposure, contrast, and framing from the reference image without any tint or brightness drift."
+        ),
         "scene_description": (
-            f"Action ({scene.planned_duration_sec:.1f}s): Quiet focused deep work at the existing workstation; "
-            "mostly steady concentration, with one brief subtle natural expression change before returning to work. "
-            "Use only existing visible items; do not introduce new actions or objects."
+            f"Action ({scene.planned_duration_sec:.1f}s): "
+            f"{scene.character_action or 'Quiet focused work at the existing workstation.'} "
+            "Perform this specified action sequence; do not introduce new props or replace it with generic activity."
+            + motion_stability_clause
+            + action_performance_clause
             if deep_work_mode
             else f"Action ({scene.planned_duration_sec:.1f}s): {scene.character_action or 'Natural calm studio presentation.'}"
+            + motion_stability_clause
+            + action_performance_clause
         ),
         "continuity_instructions": continuity_text,
         "dialogue": dialogue_layer,

@@ -151,6 +151,55 @@ def test_literal_silent_mode_fallback_never_invents_dialogue_or_presenter_gestur
     assert "guc dau" in joined_actions.lower() or "ngu say" in joined_actions.lower()
 
 
+def test_literal_fallback_maps_timecoded_actions_to_matching_clips():
+    brief = (
+        "Tạo video. 0-10 giây: Lo lắng nhìn màn hình, sau đó mỉm cười. "
+        "10-20 giây: Nhấp một ngụm cà phê đá và chống cằm. "
+        "20-30 giây: Lắc đầu rồi ngả người ra sau."
+    )
+    windows = [
+        SceneWindow(i + 1, i * 10, (i + 1) * 10, 10, None, None, i == 0)
+        for i in range(3)
+    ]
+    draft = _template_fallback_script(
+        topic=brief,
+        topic_category="ugc",
+        goal_description="",
+        language="vi-VN",
+        windows=windows,
+        character_names={None: "Sophia"},
+        voice_mode="silent",
+        script_mode="literal",
+    )
+
+    actions = [scene.character_action for scene in draft.scenes]
+    assert "Lo lắng nhìn màn hình" in actions[0]
+    assert "Nhấp một ngụm cà phê đá" in actions[1]
+    assert "Lắc đầu rồi ngả người ra sau" in actions[2]
+
+
+def test_timecoded_beat_is_split_across_shorter_model_clips_without_repeating():
+    draft = _template_fallback_script(
+        topic=(
+            "0-10 giây: Lo lắng nhìn màn hình, sau đó mỉm cười đầy hy vọng. "
+            "10-20 giây: Lúc thì nhẹ nhõm, lúc thì lo lắng khi lợi nhuận biến động."
+        ),
+        topic_category="ugc",
+        goal_description="",
+        language="vi-VN",
+        windows=_windows(3, duration=8.0),
+        character_names={None: "Sophia"},
+        voice_mode="silent",
+        script_mode="literal",
+    )
+
+    actions = [scene.character_action for scene in draft.scenes]
+    assert "Lo lắng nhìn màn hình" in actions[0]
+    assert "mỉm cười đầy hy vọng" not in actions[0]
+    assert "mỉm cười đầy hy vọng" in actions[1]
+    assert "Lo lắng nhìn màn hình" not in actions[1]
+
+
 def test_literal_mode_with_voice_speaks_the_exact_text_verbatim():
     draft = _template_fallback_script(
         topic="Toi ten la An. Hom nay toi se huong dan ban cach pha ca phe sua da ngon.",

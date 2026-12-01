@@ -156,13 +156,23 @@ def assemble_continuity_references(
 
     char_id = scene.character_id or project.default_character_id
     bg_id = scene.background_id or project.default_background_id
+    conv_char_ids = [
+        str(cid).strip()
+        for cid in ((project.timeline_config_json or {}).get("conversation_character_ids") or [])
+        if str(cid).strip()
+    ][:3]
 
     if not scene.is_master_scene and scene.scene_index > 1:
         master_asset = validate_master_gate_for_scene(db, project, scene)
         if master_asset:
             _append_media(master_asset.media_asset_id, "master_image")
 
-    if char_id:
+    if len(conv_char_ids) >= 2:
+        for idx, cid in enumerate(conv_char_ids, start=1):
+            c = db.get(Character, cid)
+            if c and c.primary_image_asset_id:
+                _append_media(c.primary_image_asset_id, f"conversation_char_{idx}")
+    elif char_id:
         character = db.get(Character, char_id)
         if character and character.primary_image_asset_id:
             _append_media(character.primary_image_asset_id, "character_primary")

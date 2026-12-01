@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.security import get_current_user
-from app.models.entities import GenerationJob, Project, Script, Scene, User
+from app.models.entities import Character, GenerationJob, Project, Script, Scene, User
 from app.schemas.studio import ProjectCreate, ProjectResponse, ProjectUpdate
 from app.services.serializers import serialize_project
 from app.services.provider_config import get_effective_runtime_config
@@ -97,6 +97,21 @@ def create_project(
     voice_mode = payload.voice_mode or runtime.default_voice_mode or "ai_generated"
     script_mode = payload.script_mode or "ai_presenter"
     voice_description = (payload.voice_description or runtime.default_voice_description).strip()
+    timeline_cfg: dict = {"voice_description": voice_description}
+    conv_ids = [cid.strip() for cid in (payload.conversation_character_ids or []) if cid and cid.strip()][:3]
+    default_char_id = payload.default_character_id
+    if len(conv_ids) >= 2:
+        conv_names: list[str] = []
+        for cid in conv_ids:
+            ch = db.get(Character, cid)
+            if ch and ch.owner_id == current_user.id:
+                conv_names.append(ch.name)
+        timeline_cfg["conversation_mode"] = True
+        timeline_cfg["conversation_character_ids"] = conv_ids
+        if conv_names:
+            timeline_cfg["conversation_character_names"] = conv_names
+        if not default_char_id:
+            default_char_id = conv_ids[0]
     project = Project(
         owner_id=current_user.id,
         name=payload.name.strip(),
@@ -108,13 +123,13 @@ def create_project(
         aspect_ratio=payload.aspect_ratio,
         export_quality=payload.export_quality,
         visual_style=payload.visual_style.strip(),
-        default_character_id=payload.default_character_id,
+        default_character_id=default_char_id,
         default_background_id=payload.default_background_id,
         image_model=_model_for_aspect(payload.image_model.strip(), payload.aspect_ratio),
         video_model=_model_for_aspect(payload.video_model.strip(), payload.aspect_ratio),
         voice_mode=voice_mode,
         script_mode=script_mode,
-        timeline_config_json={"voice_description": voice_description},
+        timeline_config_json=timeline_cfg,
         video_count=payload.video_count,
         global_rules=payload.global_rules.strip(),
         character_schedule_json=[s.model_dump() for s in payload.character_schedule_json],

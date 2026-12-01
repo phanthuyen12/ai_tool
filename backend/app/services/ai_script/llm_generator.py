@@ -63,13 +63,16 @@ def _build_llm_prompt(
     character_names: dict[Optional[str], str],
     voice_mode: str = "ai_generated",
     script_mode: str = "ai_presenter",
+    conversation_participants: Optional[list[str]] = None,
 ) -> str:
     is_silent = voice_mode == "silent"
     is_literal = script_mode == "literal"
+    participants = [p.strip() for p in (conversation_participants or []) if p.strip()][:3]
+    is_multi_conversation = len(participants) >= 2 and not is_silent and not is_literal
     slots_desc = []
     for w in windows:
         max_words = max(4, math.floor(w.duration_sec * 2.1))
-        char_name = character_names.get(w.character_id, "Presenter")
+        char_name = ", ".join(participants) if is_multi_conversation else character_names.get(w.character_id, "Presenter")
         if is_silent or is_literal:
             slots_desc.append(
                 f"- Scene {w.scene_index}: {w.start_time_sec:.0f}s to {w.end_time_sec:.0f}s "
@@ -82,6 +85,47 @@ def _build_llm_prompt(
             )
 
     slots_block = "\n".join(slots_desc)
+
+    if is_multi_conversation:
+        names_str = ", ".join(participants)
+        return (
+            f"You are a senior dialogue scriptwriter for a {len(participants)}-person seated conversation video "
+            f"(podcast / talk show / casual seated discussion).\n"
+            f"Seated Participants ({len(participants)} people in the same frame): {names_str}\n"
+            f"Topic: {topic}\n"
+            f"Category: {topic_category}\n"
+            f"Goal: {goal_description or 'Natural, engaging multi-person seated conversation'}\n"
+            f"Spoken Language: {language}\n"
+            f"Visual Style: {visual_style}\n\n"
+            f"CRITICAL LANGUAGE RULE: Write every spoken line and caption ONLY in {language}.\n"
+            f"MULTI-SPEAKER FORMAT RULE: Every scene's \"dialogue\" MUST contain 2-3 short conversational turns "
+            f"formatted strictly as `SpeakerName: spoken line` (one turn per line), using ONLY these exact speaker names: {names_str}. "
+            "Rotate turns naturally across all participants so everyone participates across the video. "
+            "Keep each scene's total spoken words within the STRICT max spoken words budget, using complete sentences.\n"
+            "ACTION RULE: In \"character_action\", describe all seated participants interacting naturally "
+            "(who is speaking, making eye contact, subtle hand gestures, while the other seated participant(s) listen and nod calmly). "
+            "Keep camera framing stable so all seated participants stay visible.\n\n"
+            "You MUST produce an exact JSON object matching the exact scene timeline below.\n"
+            f"Scene timeline slots:\n{slots_block}\n\n"
+            "Return ONLY valid JSON with schema:\n"
+            "{\n"
+            '  "title": "string",\n'
+            '  "objective": "string",\n'
+            '  "opening_hook": "string",\n'
+            '  "narration_summary": "string",\n'
+            '  "scenes": [\n'
+            "    {\n"
+            '      "scene_index": 1,\n'
+            '      "title": "short scene label",\n'
+            '      "dialogue": "SpeakerA: ...\\nSpeakerB: ...",\n'
+            '      "caption_text": "same as dialogue",\n'
+            '      "character_action": "seated conversation posture, eye contact, and natural listener reactions",\n'
+            '      "camera_motion": "Static eye-level medium wide shot showing all seated speakers",\n'
+            '      "transition_type": "none"\n'
+            "    }\n"
+            "  ]\n"
+            "}"
+        )
 
     if is_literal:
         if is_silent:
@@ -110,8 +154,11 @@ def _build_llm_prompt(
             "progresses naturally from one slot to the next. Do not restart, repeat, or summarize prior scenes; "
             "each scene continues exactly where the previous one left off.\n"
             "The \"character_action\" field describes precisely and only the visible physical action/pose/"
-            "expression happening in that time slice, using only details already present above. Do not describe "
-            "the subject as presenting to an audience or gesturing to explain, unless the text explicitly says so.\n\n"
+            "expression happening in that time slice, using only details already present above. If the source has "
+            "timestamped ranges, split each range's ordered actions across the model-sized scene slots that overlap it. "
+            "Do not repeat an already-completed action in the next scene, add filler scenes, or show an empty set unless "
+            "explicitly requested. Silent means no speech, not no movement. Do not describe the subject as presenting "
+            "to an audience or gesturing to explain unless the text explicitly says so.\n\n"
             "You MUST produce an exact JSON object matching the exact scene timeline below.\n"
             f"Scene timeline slots:\n{slots_block}\n\n"
             "Return ONLY valid JSON with schema:\n"
@@ -196,18 +243,27 @@ def _literal_fallback_script(
     text = re.sub(r"\s+", " ", (topic or "").strip())
     is_vi = (language or "en-US").lower().startswith("vi") or bool(re.search(r"[À-ỹ]", text))
     chunks = _split_source_across_windows(text, windows, is_vi) if text else []
+    timed_beats = _extract_timecoded_action_beats(text)
+    timed_actions = _distribute_timecoded_actions(timed_beats, windows)
+    global_visual_rules = _extract_global_visual_rules(text) if timed_beats else ""
+    if global_visual_rules:
+        timed_actions = [
+            f"{action}. Global visual constraints: {global_visual_rules}" if action else action
+            for action in timed_actions
+        ]
     titles = _source_scene_titles(len(windows), is_vi)
     is_silent = voice_mode == "silent"
     scenes: list[GeneratedSceneDraft] = []
     last_chunk = text
     for idx, w in enumerate(windows):
         chunk = chunks[idx] if idx < len(chunks) else ""
+        timed_action = timed_actions[idx] if idx < len(timed_actions) else ""
         char_name = character_names.get(w.character_id, "Subject")
         if is_silent:
             # Visual continuity, not speech: reusing the last described pose for a
             # trailing scene (when the source runs out) just holds the same action,
             # it doesn't sound like duplicated/repeated audio.
-            effective = chunk or last_chunk
+            effective = timed_action or chunk or last_chunk
             last_chunk = effective
             dialogue = ""
             caption_text = ""
@@ -243,6 +299,116 @@ def _literal_fallback_script(
         scenes=scenes,
         raw_payload={"mode": "template_fallback_literal", "scene_count": len(scenes)},
     )
+
+
+def _extract_timecoded_action_beats(text: str) -> list[tuple[float, float, str]]:
+    """Extract timestamped action directions such as `10-20 giây: ...` from literal prompts."""
+    marker = re.compile(
+        r"(?<!\d)(\d{1,3})\s*[-–]\s*(\d{1,3})\s*(?:giây|seconds?|secs?|s)\s*:",
+        flags=re.IGNORECASE,
+    )
+    matches = list(marker.finditer(text or ""))
+    post_action_rules = _extract_post_action_visual_rules(text, matches)
+    action_text_end = post_action_rules[0] if post_action_rules else len(text or "")
+    beats: list[tuple[float, float, str]] = []
+    for idx, match in enumerate(matches):
+        start = float(match.group(1))
+        end = float(match.group(2))
+        if end <= start:
+            continue
+        stop = matches[idx + 1].start() if idx + 1 < len(matches) else action_text_end
+        action = re.sub(r"\s+", " ", text[match.end():stop]).strip(" \t,;:-")
+        if action:
+            beats.append((start, end, action))
+    return beats
+
+
+def _extract_global_visual_rules(text: str) -> str:
+    """Collect prompt context before the timeline and global constraints after it."""
+    marker = re.compile(
+        r"(?<!\d)(\d{1,3})\s*[-–]\s*(\d{1,3})\s*(?:giây|seconds?|secs?|s)\s*:",
+        flags=re.IGNORECASE,
+    )
+    matches = list(marker.finditer(text or ""))
+    if not matches:
+        return ""
+    preamble = (text or "")[:matches[0].start()].strip(" .;,-")
+    post_rules = _extract_post_action_visual_rules(text, matches)
+    trailing = (text or "")[post_rules[0]:] if post_rules else ""
+    trailing = re.split(r"\s*[•|]\s*(?:\d+\s*s|\d+:\d+|9:16|16:9|1:1|en-US|vi-VN)\b", trailing, maxsplit=1, flags=re.IGNORECASE)[0]
+    return " ".join(part for part in (preamble, trailing.strip(" .;,-")) if part)
+
+
+def _extract_post_action_visual_rules(
+    text: str, timecode_matches: list[re.Match[str]]
+) -> Optional[tuple[int, str]]:
+    """Find a global-direction clause after the final timestamped movement."""
+    if not timecode_matches:
+        return None
+    starts = list(re.finditer(
+        r"(?i)(?<!\w)(?:giữ\s+nguyên|không\s+thay\s+đổi|duy\s+trì|tự\s+nhiên\s+mượt\s+mà|"
+        r"maintain|keep\s+(?:the\s+)?(?:same|original)|do\s+not\s+change|avoid\s+(?:camera|color|colour))\b",
+        text or "",
+    ))
+    after_last_marker = timecode_matches[-1].end()
+    rule = next((item for item in starts if item.start() > after_last_marker), None)
+    return (rule.start(), rule.group(0)) if rule else None
+
+
+def _split_action_steps(action: str) -> list[str]:
+    """Split a timed direction into ordered, visibly distinct movements."""
+    pieces = re.split(
+        r"\s*(?:[,;]+|\b(?:sau\s+đó|tiếp\s+theo|rồi\s+sau\s+đó|then|after that|next)\b)\s*",
+        action,
+        flags=re.IGNORECASE,
+    )
+    return [piece.strip(" .,:;-") for piece in pieces if piece.strip(" .,:;- ")]
+
+
+def _distribute_timecoded_actions(
+    beats: list[tuple[float, float, str]], windows: list[SceneWindow]
+) -> list[str]:
+    """Split actions across overlapping model clips so adjacent clips do not replay a whole beat."""
+    assigned: list[list[str]] = [[] for _ in windows]
+    for beat_start, beat_end, action in beats:
+        clip_indexes = [
+            idx for idx, window in enumerate(windows)
+            if min(window.end_time_sec, beat_end) > max(window.start_time_sec, beat_start)
+        ]
+        if not clip_indexes:
+            continue
+        steps = _split_action_steps(action) or [action]
+        # Partition consecutive actions evenly across the model clips intersecting this timestamp range.
+        step_groups: list[list[str]] = [[] for _ in clip_indexes]
+        for step_idx, step in enumerate(steps):
+            group_idx = min(len(clip_indexes) - 1, step_idx * len(clip_indexes) // len(steps))
+            step_groups[group_idx].append(step)
+        for clip_idx, group in zip(clip_indexes, step_groups):
+            if group:
+                assigned[clip_idx].append("; then ".join(group))
+    return ["; then ".join(actions) for actions in assigned]
+
+
+def _apply_timecoded_silent_actions(
+    scenes: list[GeneratedSceneDraft],
+    windows: list[SceneWindow],
+    topic: str,
+    character_names: dict[Optional[str], str],
+) -> None:
+    """Use timestamp-mapped source actions as ground truth in silent literal mode."""
+    beats = _extract_timecoded_action_beats(topic)
+    if not beats:
+        return
+    actions = _distribute_timecoded_actions(beats, windows)
+    global_rules = _extract_global_visual_rules(topic)
+    for idx, (scene, window) in enumerate(zip(scenes, windows)):
+        action = actions[idx] if idx < len(actions) else ""
+        if not action:
+            continue
+        name = character_names.get(window.character_id)
+        scene.character_action = f"{name}: {action}" if name else action
+        if global_rules:
+            scene.character_action += f". Global visual constraints: {global_rules}"
 
 
 def _template_fallback_script(
@@ -437,6 +603,34 @@ def _fallback_topic_label(topic: str) -> str:
     return first_sentence[:70].rstrip(" ,;:") or "the topic"
 
 
+def _apply_conversation_fallback(
+    draft: GeneratedScriptDraft,
+    participants: list[str],
+    language: str,
+) -> None:
+    """Convert single-speaker fallback scenes into natural 2-3 person seated dialogue turns."""
+    is_vi = (language or "en-US").lower().startswith("vi")
+    names_str = ", ".join(participants)
+    for idx, sc in enumerate(draft.scenes):
+        lead = participants[idx % len(participants)]
+        reply = participants[(idx + 1) % len(participants)]
+        base_line = (sc.dialogue or "").strip()
+        if base_line and ":" not in base_line.splitlines()[0]:
+            follow = (
+                "Đúng rồi, điểm này rất thực tế để áp dụng ngay."
+                if is_vi
+                else "That makes total sense, and it is practical to apply right away."
+            )
+            sc.dialogue = f"{lead}: {base_line}\n{reply}: {follow}"
+            sc.caption_text = sc.dialogue
+        sc.character_action = (
+            f"{names_str} seated comfortably together; {lead} speaks with natural hand gestures "
+            f"and eye contact while {reply} listens attentively and responds."
+        )
+        sc.camera_motion = "Static eye-level medium wide shot showing all seated speakers"
+    draft.narration_summary = " ".join(s.dialogue for s in draft.scenes if s.dialogue)
+
+
 def generate_script_draft(
     *,
     runtime_cfg: EffectiveRuntimeConfig,
@@ -449,11 +643,13 @@ def generate_script_draft(
     character_names: dict[Optional[str], str],
     voice_mode: str = "ai_generated",
     script_mode: str = "ai_presenter",
+    conversation_participants: Optional[list[str]] = None,
 ) -> GeneratedScriptDraft:
     """Generate a structured multi-scene script using configured LLM provider or template fallback."""
+    participants = [p.strip() for p in (conversation_participants or []) if p.strip()][:3]
     api_key = (runtime_cfg.script_llm_api_key or "").strip()
     if not api_key:
-        return _template_fallback_script(
+        draft = _template_fallback_script(
             topic=topic,
             topic_category=topic_category,
             goal_description=goal_description,
@@ -463,6 +659,9 @@ def generate_script_draft(
             voice_mode=voice_mode,
             script_mode=script_mode,
         )
+        if len(participants) >= 2 and voice_mode != "silent" and script_mode != "literal":
+            _apply_conversation_fallback(draft, participants, language)
+        return draft
 
     prompt = _build_llm_prompt(
         topic=topic,
@@ -474,6 +673,7 @@ def generate_script_draft(
         character_names=character_names,
         voice_mode=voice_mode,
         script_mode=script_mode,
+        conversation_participants=participants,
     )
 
     try:
@@ -556,6 +756,8 @@ def generate_script_draft(
                     transition_type=str(item.get("transition_type") or "none"),
                 )
             )
+        if is_literal and is_silent:
+            _apply_timecoded_silent_actions(scenes, windows, topic, character_names)
         return GeneratedScriptDraft(
             title=str(parsed.get("title") or f"{topic} Video Script"),
             objective=str(parsed.get("objective") or goal_description),
@@ -579,6 +781,8 @@ def generate_script_draft(
             voice_mode=voice_mode,
             script_mode=script_mode,
         )
+        if len(participants) >= 2 and voice_mode != "silent" and script_mode != "literal":
+            _apply_conversation_fallback(fallback, participants, language)
         fallback.raw_payload["llm_error"] = str(exc)
         return fallback
 

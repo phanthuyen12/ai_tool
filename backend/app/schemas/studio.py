@@ -214,6 +214,7 @@ class ProjectCreate(BaseModel):
         "Static camera on narration. No background music unless requested."
     )
     character_schedule_json: list[CharacterScheduleSlot] = Field(default_factory=list)
+    conversation_character_ids: Optional[list[str]] = None
     auto_approve_master: bool = False
 
 
@@ -237,6 +238,7 @@ class ProjectUpdate(BaseModel):
     video_count: Optional[int] = Field(default=None, ge=1, le=200)
     global_rules: Optional[str] = None
     character_schedule_json: Optional[list[CharacterScheduleSlot]] = None
+    conversation_character_ids: Optional[list[str]] = None
     auto_approve_master: Optional[bool] = None
     status: Optional[str] = None
 

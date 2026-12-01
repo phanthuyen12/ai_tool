@@ -103,6 +103,36 @@ export default function ProjectStudioPage() {
     },
   });
 
+  const updateSceneMutation = useMutation({
+    mutationFn: ({ sceneId, changes }: { sceneId: string; changes: Record<string, string> }) =>
+      apiFetch(`/scenes/${sceneId}`, { method: "PATCH", body: JSON.stringify(changes) }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["scenes", projectId] });
+      pushToast({ title: "Đã lưu chỉnh sửa cảnh", variant: "success" });
+    },
+    onError: (err: unknown) => pushToast({ title: "Không thể lưu cảnh", description: err instanceof Error ? err.message : "Lỗi không xác định", variant: "error" }),
+  });
+
+  const applySceneSuggestion = async (scene: Scene, kind: "image" | "video", suggestion: string) => {
+    const prompt = scene.prompts.find((item) => item.prompt_type === kind);
+    if (!prompt || !suggestion.trim()) return;
+    const layers = { ...prompt.layers_json };
+    const instruction = `Revision request: ${suggestion.trim()}`;
+    layers.scene_description = [layers.scene_description, instruction].filter(Boolean).join("\n\n");
+    try {
+      await apiFetch(`/scenes/${scene.id}/prompts`, {
+        method: "PUT",
+        body: JSON.stringify({ prompt_type: kind, layers_json: layers, is_manual_override: true }),
+      });
+      await apiFetch(`/scenes/${scene.id}/generate-${kind}`, { method: "POST" });
+      qc.invalidateQueries({ queryKey: ["scenes", projectId] });
+      qc.invalidateQueries({ queryKey: ["jobs", projectId] });
+      pushToast({ title: `Đã lưu góp ý và xếp hàng tạo lại ${kind === "image" ? "ảnh" : "video"}`, variant: "info" });
+    } catch (err) {
+      pushToast({ title: "Không thể áp dụng góp ý", description: err instanceof Error ? err.message : "Lỗi không xác định", variant: "error" });
+    }
+  };
+
   const genImageMutation = useMutation({
     mutationFn: (sceneId: string) => apiFetch(`/scenes/${sceneId}/generate-image`, { method: "POST" }),
     onSuccess: () => {
@@ -300,6 +330,9 @@ export default function ProjectStudioPage() {
                   onGenImage={() => genImageMutation.mutate(scene.id)}
                   onApprove={() => approveMutation.mutate(scene.id)}
                   onGenVideo={() => genVideoMutation.mutate(scene.id)}
+                  onSaveScene={(changes) => updateSceneMutation.mutate({ sceneId: scene.id, changes })}
+                  onApplySuggestion={(kind, suggestion) => applySceneSuggestion(scene, kind, suggestion)}
+                  savePending={updateSceneMutation.isPending && updateSceneMutation.variables?.sceneId === scene.id}
                   genImagePending={genImageMutation.isPending && genImageMutation.variables === scene.id}
                   approvePending={approveMutation.isPending && approveMutation.variables === scene.id}
                   genVideoPending={genVideoMutation.isPending && genVideoMutation.variables === scene.id}
@@ -386,6 +419,9 @@ function SceneCard({
   onGenImage,
   onApprove,
   onGenVideo,
+  onSaveScene,
+  onApplySuggestion,
+  savePending,
   genImagePending,
   approvePending,
   genVideoPending,
@@ -396,11 +432,19 @@ function SceneCard({
   onGenImage: () => void;
   onApprove: () => void;
   onGenVideo: () => void;
+  onSaveScene: (changes: Record<string, string>) => void;
+  onApplySuggestion: (kind: "image" | "video", suggestion: string) => void;
+  savePending: boolean;
   genImagePending: boolean;
   approvePending: boolean;
   genVideoPending: boolean;
 }) {
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [dialogue, setDialogue] = useState(scene.dialogue);
+  const [action, setAction] = useState(scene.character_action);
+  const [imageSuggestion, setImageSuggestion] = useState("");
+  const [videoSuggestion, setVideoSuggestion] = useState("");
   const hasImage = !!scene.image_url;
   const isApproved = scene.approval_status === "approved" || autoApprove;
   const hasVideo = !!scene.video_url;
@@ -439,7 +483,19 @@ function SceneCard({
             </span>
           )}
         </div>
-        <p className="text-xs text-slate-600 line-clamp-2">{scene.dialogue}</p>
+        {editing ? (
+          <div className="grid gap-2 rounded-lg border border-slate-200 bg-white p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-medium text-slate-600">Mẫu hội thoại:</span>
+              <button type="button" onClick={() => setDialogue("Người 1: [Lời thoại người thứ nhất]\nNgười 2: [Lời thoại người thứ hai]")} className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] hover:bg-slate-50">2 người</button>
+              <button type="button" onClick={() => setDialogue("Người 1: [Lời thoại người thứ nhất]\nNgười 2: [Lời thoại người thứ hai]\nNgười 3: [Lời thoại người thứ ba]")} className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] hover:bg-slate-50">3 người</button>
+            </div>
+            <label className="text-[11px] font-medium text-slate-600">Lời thoại (mỗi lượt một dòng theo dạng `Tên: câu nói`)<textarea value={dialogue} onChange={(event) => setDialogue(event.target.value)} rows={4} className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs" placeholder={'An: Bạn nghĩ sao về ý tưởng này?\nBình: Mình nghĩ chúng ta nên thử.'} /></label>
+            <p className="text-[10px] text-slate-500">Lưu cảnh xong, bấm “Sinh lại ảnh” rồi duyệt ảnh; sau đó bấm “Sinh lại video” để tạo clip hội thoại.</p>
+            <label className="text-[11px] font-medium text-slate-600">Hành động / biểu cảm<textarea value={action} onChange={(event) => setAction(event.target.value)} rows={2} className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs" /></label>
+            <div className="flex gap-2"><button type="button" disabled={savePending} onClick={() => { onSaveScene({ dialogue, caption_text: dialogue, character_action: action }); setEditing(false); }} className="rounded-lg bg-green-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50">{savePending ? "Đang lưu…" : "Lưu cảnh"}</button><button type="button" onClick={() => { setDialogue(scene.dialogue); setAction(scene.character_action); setEditing(false); }} className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs">Hủy</button></div>
+          </div>
+        ) : <p className="text-xs text-slate-600 line-clamp-2 whitespace-pre-line">{scene.dialogue}</p>}
         <p className="text-[11px] text-slate-400">
           {scene.character_name || "—"} • {scene.background_name || "—"} • {scene.planned_duration_sec}s
           {scene.speech_warning && <span className="text-amber-600"> • {scene.speech_warning}</span>}
@@ -452,6 +508,7 @@ function SceneCard({
         )}
 
         <div className="flex items-center gap-2 pt-1 flex-wrap">
+          <button type="button" onClick={() => setEditing((value) => !value)} className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100">{editing ? "Đóng chỉnh sửa" : "Sửa cảnh"}</button>
           <button
             onClick={onGenImage}
             disabled={genImagePending || gateBlocked}
@@ -483,6 +540,10 @@ function SceneCard({
               {genVideoPending ? "Đang sinh video..." : hasVideo ? "Sinh lại video" : "Sinh video"}
             </button>
           )}
+        </div>
+        <div className="grid gap-2 border-t border-slate-200 pt-3 md:grid-cols-2">
+          <label className="text-[11px] font-medium text-slate-600">Góp ý tạo lại ảnh<textarea value={imageSuggestion} onChange={(event) => setImageSuggestion(event.target.value)} rows={2} placeholder="Ví dụ: đổi góc máy sang trung cảnh, giữ nguyên gương mặt và ánh sáng…" className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs" /><button type="button" disabled={!imageSuggestion.trim() || genImagePending || gateBlocked} onClick={() => { onApplySuggestion("image", imageSuggestion); setImageSuggestion(""); }} className="mt-1 rounded-lg border border-green-200 bg-green-50 px-2.5 py-1.5 text-[11px] font-semibold text-green-800 disabled:opacity-40">Lưu góp ý & tạo lại ảnh</button></label>
+          <label className="text-[11px] font-medium text-slate-600">Góp ý tạo lại video<textarea value={videoSuggestion} onChange={(event) => setVideoSuggestion(event.target.value)} rows={2} placeholder="Ví dụ: nói chậm hơn, chuyển lượt thoại tự nhiên, không đổi bối cảnh…" className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs" /><button type="button" disabled={!videoSuggestion.trim() || genVideoPending || !hasImage || !isApproved} onClick={() => { onApplySuggestion("video", videoSuggestion); setVideoSuggestion(""); }} className="mt-1 rounded-lg border border-green-200 bg-green-50 px-2.5 py-1.5 text-[11px] font-semibold text-green-800 disabled:opacity-40">Lưu góp ý & tạo lại video</button></label>
         </div>
       </div>
       {previewOpen && scene.video_url && (

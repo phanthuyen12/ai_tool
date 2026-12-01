@@ -85,7 +85,7 @@ def test_build_image_prompt_master_and_continuity_layers():
         is_master_scene=True,
     )
     assert set(layers1.keys()) == set(PROMPT_LAYER_KEYS)
-    assert "Master Visual Reference" in layers1["continuity_instructions"]
+    assert "Master Visual & Color Reference" in layers1["continuity_instructions"]
     assert "vertical 9:16" in compiled1
     assert "Senior Forex Expert" in compiled1
 
@@ -174,6 +174,77 @@ def test_veo_r2v_prompt_sets_identity_reference_hierarchy():
     assert "do not recap" in layers["dialogue"]
 
 
+def test_two_speaker_dialogue_assigns_lines_and_allows_exactly_two_people():
+    project = _sample_project()
+    project.language = "vi-VN"
+    char, rule, bg = _sample_char_and_bg()
+    scene = Scene(
+        id="s-dialogue",
+        project_id=project.id,
+        script_id="sc1",
+        scene_index=1,
+        title="Hai người trao đổi",
+        planned_duration_sec=8.0,
+        dialogue="An: Bạn thấy kế hoạch này thế nào?\nBình: Mình đồng ý, hãy thử ngay.",
+        character_action="Hai người ngồi đối diện trò chuyện.",
+    )
+
+    image_layers, _ = build_image_prompt_layers(
+        scene=scene,
+        project=project,
+        character=char,
+        char_rule=rule,
+        background=bg,
+        is_master_scene=True,
+    )
+    video_layers, _ = build_video_prompt_layers(
+        scene=scene,
+        project=project,
+        character=char,
+        char_rule=rule,
+        background=bg,
+    )
+
+    assert "An and Bình" in image_layers["negative_constraints"]
+    assert "2-person seated conversation" in video_layers["dialogue"]
+    assert "An and Bình" in video_layers["continuity_instructions"]
+    assert "exactly once" in video_layers["dialogue"]
+
+
+def test_three_speaker_dialogue_requests_exactly_three_people():
+    project = _sample_project()
+    char, rule, bg = _sample_char_and_bg()
+    scene = Scene(
+        id="s-three-speakers",
+        project_id=project.id,
+        script_id="sc1",
+        scene_index=1,
+        title="Three-way conversation",
+        planned_duration_sec=8.0,
+        dialogue="An: First point.\nBinh: Second point.\nChi: Final thought.",
+    )
+
+    image_layers, _ = build_image_prompt_layers(
+        scene=scene,
+        project=project,
+        character=char,
+        char_rule=rule,
+        background=bg,
+        is_master_scene=True,
+    )
+    video_layers, _ = build_video_prompt_layers(
+        scene=scene,
+        project=project,
+        character=char,
+        char_rule=rule,
+        background=bg,
+    )
+
+    assert "exactly the 3 seated conversation participants" in image_layers["negative_constraints"]
+    assert "3-person seated conversation" in video_layers["dialogue"]
+    assert "An, Binh, and Chi" in video_layers["continuity_instructions"]
+
+
 def test_deep_work_mode_is_silent_and_keeps_action_focused():
     project = _sample_project()
     project.global_rules = "[DEEP_WORK_MODE]"
@@ -186,7 +257,7 @@ def test_deep_work_mode_is_silent_and_keeps_action_focused():
         title="Focused work",
         planned_duration_sec=8.0,
         dialogue="This dialogue must not be used.",
-        character_action="",
+        character_action="She takes a sip of iced coffee, rests her chin on one hand, then sighs.",
     )
     layers, compiled = build_video_prompt_layers(
         scene=scene,
@@ -195,9 +266,10 @@ def test_deep_work_mode_is_silent_and_keeps_action_focused():
         char_rule=rule,
         background=bg,
     )
-    assert "Completely silent deep-work performance" in layers["dialogue"]
-    assert "brief thought" in layers["dialogue"]
-    assert "focused deep work" in layers["scene_description"]
+    assert "Completely silent performance" in layers["dialogue"]
+    assert "takes a sip of iced coffee" in layers["scene_description"]
+    assert "silence does not mean stillness" in layers["dialogue"]
+    assert "do not hold one static seated pose" in layers["scene_description"]
     assert "This dialogue must not be used" not in compiled
 
 
