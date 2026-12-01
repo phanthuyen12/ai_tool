@@ -106,7 +106,9 @@ services:
     deploy:
       resources:
         limits:
-          memory: 768M
+          # FFmpeg xfade/encode on 1080x1920 clips needs more than 768M; libx264 was
+          # getting OOM-killed (exit -9) on the final render of longer projects.
+          memory: 1536M
     logging:
       driver: json-file
       options:
