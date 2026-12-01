@@ -14,6 +14,8 @@ from app.workers.tasks import run_project_render_job, run_scene_image_job, run_s
 
 logger = logging.getLogger(__name__)
 
+_CANCELLED = "Cancelled by user"
+
 
 def _set_parent_progress(job_id: str, progress: int, message: str) -> bool:
     with SessionLocal() as db:
@@ -49,8 +51,37 @@ def _new_child_job(project: Project, scene: Scene | None, job_type: str, model: 
         return row.id
 
 
-def _run_child(job_id: str, actor) -> None:
+def _parent_cancelled(parent_job_id: str | None) -> bool:
+    if not parent_job_id:
+        return False
+    with SessionLocal() as db:
+        parent = db.get(GenerationJob, parent_job_id)
+        return bool(parent and parent.status == "cancelled")
+
+
+def _run_child(job_id: str, actor, parent_job_id: str | None = None) -> None:
+    def _abort_if_parent_cancelled() -> bool:
+        # The pipeline uses the parent job as its cancellation flag while the child only
+        # reacts to its own status: without this, a cancelled pipeline keeps producing.
+        if not _parent_cancelled(parent_job_id):
+            return False
+        with SessionLocal() as db:
+            child = db.get(GenerationJob, job_id)
+            if child and child.status not in ("completed", "cancelled"):
+                child.status = "cancelled"
+                child.error_code = "PARENT_CANCELLED"
+                child.error_message = "Cancelled with automatic production"
+                child.status_message = "Cancelled with parent job"
+                child.completed_at = datetime.now(timezone.utc)
+                db.commit()
+                publish_job_event(job_id, "cancelled", {"status": "cancelled", "status_message": child.status_message})
+        return True
+
+    if _abort_if_parent_cancelled():
+        raise RuntimeError(_CANCELLED)
     actor.fn(job_id)
+    if _abort_if_parent_cancelled():
+        raise RuntimeError(_CANCELLED)
     with SessionLocal() as db:
         child = db.get(GenerationJob, job_id)
         if not child or child.status != "completed":
@@ -87,36 +118,60 @@ def run_project_auto_production(parent_job_id: str) -> None:
         if not scene_ids:
             raise RuntimeError("The active script has no scenes.")
 
-        # Prepare scene images first so each scene has an approved image anchor.
+        # Scene-by-scene chain: image -> video -> last-frame continuity image, then the
+        # next scene. Scene N's image must NOT be generated before Scene N-1's video
+        # exists, because both its opening frame and its image references come from the
+        # previous clip's actual final frame. Rendering every image up front would anchor
+        # scene N on a still the previous video never ends on (visible jump cut).
+        total_steps = max(1, len(scene_ids))
         for idx, scene_id in enumerate(scene_ids):
-            if not _set_parent_progress(parent_job_id, 5 + int(idx / max(1, len(scene_ids)) * 35), f"Generating scene images ({idx + 1}/{len(scene_ids)})"):
+            base_progress = int(idx / total_steps * 86)
+
+            if not _set_parent_progress(parent_job_id, 5 + base_progress, f"Scene {idx + 1}/{len(scene_ids)}: preparing reference image"):
                 return
             with SessionLocal() as db:
                 scene = db.get(Scene, scene_id)
                 project = db.get(Project, scene.project_id)
                 image_asset = get_active_scene_image_asset(db, scene.id)
                 media = db.get(MediaAsset, image_asset.media_asset_id) if image_asset else None
-                needs_image = image_asset is None or not aspect_ratio_matches(media.width if media else None, media.height if media else None, project.aspect_ratio)
-                if image_asset and scene.approval_status != "approved":
-                    approve_scene_image(db, scene)
-                    db.commit()
+                # Scene 1 needs its own Master Image. Every later scene starts from the
+                # previous clip's final frame, so no image API call is made for it: only
+                # an existing, unapproved image is refreshed (ratio fix / manual request).
+                needs_image = scene.approval_status != "approved" and (
+                    (scene.scene_index == 1 and image_asset is None)
+                    or (
+                        image_asset is not None
+                        and project.aspect_ratio != "1:1"
+                        and not aspect_ratio_matches(media.width if media else None, media.height if media else None, project.aspect_ratio)
+                    )
+                )
             if needs_image:
                 child_id = _new_child_job(project, scene, "scene_image", project.image_model)
-                _run_child(child_id, run_scene_image_job)
+                try:
+                    _run_child(child_id, run_scene_image_job, parent_job_id)
+                except RuntimeError as exc:
+                    if str(exc) != _CANCELLED and scene.status == "failed":
+                        # The scene is left "failed" by its own job; put back a retryable
+                        # state so "Sinh ảnh" works again without regenerating earlier scenes.
+                        with SessionLocal() as db:
+                            scene = db.get(Scene, scene_id)
+                            if scene and scene.status == "failed":
+                                scene.status = "draft"
+                                db.commit()
+                    raise
                 with SessionLocal() as db:
                     scene = db.get(Scene, scene_id)
                     project = db.get(Project, scene.project_id)
                     image_asset = get_active_scene_image_asset(db, scene.id)
                     media = db.get(MediaAsset, image_asset.media_asset_id) if image_asset else None
+                    if not image_asset:
+                        raise RuntimeError(f"Scene {scene.scene_index} has no image after image generation.")
                     if project.aspect_ratio != "1:1" and not aspect_ratio_matches(media.width if media else None, media.height if media else None, project.aspect_ratio):
                         raise RuntimeError(f"Scene {scene.scene_index} image aspect does not match project ratio {project.aspect_ratio}; selected image model={project.image_model}.")
                     approve_scene_image(db, scene)
                     db.commit()
 
-        # Generate clips in order. Each completed clip produces an ending-frame
-        # continuity image consumed by the next clip's video-generation job.
-        for idx, scene_id in enumerate(scene_ids):
-            if not _set_parent_progress(parent_job_id, 42 + int(idx / max(1, len(scene_ids)) * 42), f"Generating scene videos ({idx + 1}/{len(scene_ids)})"):
+            if not _set_parent_progress(parent_job_id, 5 + base_progress + int(0.5 * 86 / total_steps), f"Scene {idx + 1}/{len(scene_ids)}: generating video"):
                 return
             with SessionLocal() as db:
                 scene = db.get(Scene, scene_id)
@@ -126,7 +181,7 @@ def run_project_auto_production(parent_job_id: str) -> None:
                 needs_video = video_asset is None or not aspect_ratio_matches(media.width if media else None, media.height if media else None, project.aspect_ratio)
             if needs_video:
                 child_id = _new_child_job(project, scene, "scene_video", project.video_model)
-                _run_child(child_id, run_scene_video_job)
+                _run_child(child_id, run_scene_video_job, parent_job_id)
                 with SessionLocal() as db:
                     scene = db.get(Scene, scene_id)
                     project = db.get(Project, scene.project_id)
@@ -152,7 +207,7 @@ def run_project_auto_production(parent_job_id: str) -> None:
             db.commit()
             db.refresh(render)
             render_job_id = _new_child_job(project, None, "project_render", "ffmpeg", render)
-        _run_child(render_job_id, run_project_render_job)
+        _run_child(render_job_id, run_project_render_job, parent_job_id)
 
         with SessionLocal() as db:
             parent = db.get(GenerationJob, parent_job_id)
@@ -164,6 +219,9 @@ def run_project_auto_production(parent_job_id: str) -> None:
                 db.commit()
                 publish_job_event(parent_job_id, "completed", {"status": "completed", "progress_percent": 100, "status_message": parent.status_message})
     except Exception as exc:
+        if str(exc) == _CANCELLED:
+            logger.info("Automatic production stopped for cancelled parent job %s", parent_job_id)
+            return
         logger.exception("Automatic production failed for parent job %s", parent_job_id)
         with SessionLocal() as db:
             parent = db.get(GenerationJob, parent_job_id)

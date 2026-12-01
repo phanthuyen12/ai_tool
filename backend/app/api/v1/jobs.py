@@ -1,16 +1,23 @@
 import json
+import logging
+from datetime import datetime, timezone
 from typing import Optional
+
+import redis
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.events import subscribe_job_events
+from app.core.events import publish_job_event, subscribe_job_events
 from app.core.security import get_current_user
 from app.models.entities import GenerationAttempt, GenerationJob, User
 from app.schemas.studio import GenerationAttemptResponse, GenerationJobResponse
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
@@ -110,6 +117,37 @@ def cancel_job(
         return _serialize_job(db, job, include_attempts=True)
     job.status = "cancelled"
     job.status_message = "Cancelled by user"
+    # Cancelling automatic production must also stop the scene job it is currently
+    # waiting on, otherwise the chain keeps generating images/videos.
+    if job.job_type == "project_auto_production":
+        children = db.scalars(
+            select(GenerationJob).where(
+                GenerationJob.project_id == job.project_id,
+                GenerationJob.job_type.in_(["scene_image", "scene_video"]),
+                GenerationJob.status.in_(["queued", "running"]),
+                GenerationJob.created_at >= job.created_at,
+            )
+        ).all()
+        held_slot_owner = next((child.worker_id for child in children if child.worker_id), None)
+        for child in children:
+            child.status = "cancelled"
+            child.error_code = "PARENT_CANCELLED"
+            child.error_message = "Cancelled with automatic production"
+            child.status_message = "Cancelled with parent job"
+            child.completed_at = datetime.now(timezone.utc)
+            publish_job_event(child.id, "cancelled", {"status": "cancelled", "status_message": child.status_message})
+        # The child handler is parked inside distributed_concurrency_slot() and only
+        # notices the cancel once it exits, so free the slot it holds now to unblock
+        # other jobs.
+        try:
+            client = redis.Redis.from_url(get_settings().redis_url, decode_responses=True)
+            for pattern in ("flow_slot:image:*", "flow_slot:video:*"):
+                for key in client.scan_iter(match=pattern, count=10):
+                    if client.get(key) == held_slot_owner:
+                        client.delete(key)
+            client.close()
+        except Exception:
+            logger.warning("Could not release concurrency slots for cancelled job %s", job.id)
     db.commit()
     db.refresh(job)
     return _serialize_job(db, job, include_attempts=True)

@@ -40,6 +40,7 @@ from app.services.generation.continuity import (
     evaluate_image_continuity,
     get_active_scene_image_asset,
     get_active_scene_video_asset,
+    get_previous_scene_last_frame,
 )
 from app.services.media_storage.base import TempWorkspaceManager, cleanup_stale_temp_dirs, get_disk_status
 from app.services.media_storage.manager import MediaStorageService
@@ -492,17 +493,21 @@ def run_scene_video_job(job_id: str) -> None:
             return
 
         active_img = get_active_scene_image_asset(db, scene.id)
-        if not active_img:
+        previous_frame, _ = get_previous_scene_last_frame(db, scene)
+        if not active_img and not previous_frame:
             _fail_job(
                 db,
                 job,
                 scene,
                 "MISSING_SCENE_IMAGE",
-                "Generate and approve a reference image for this scene before generating video.",
+                "This scene starts from the previous scene's final frame: generate the previous video first (or give this scene its own image).",
                 scene_fail_status="draft",
             )
             return
-        if scene.approval_status != "approved" and not project.auto_approve_master:
+        if not active_img and scene.approval_status != "approved":
+            # Seeded from the previous clip: the opening frame is already final.
+            scene.approval_status = "approved"
+        if active_img and scene.approval_status != "approved" and not project.auto_approve_master:
             _fail_job(
                 db,
                 job,
@@ -519,13 +524,18 @@ def run_scene_video_job(job_id: str) -> None:
 
         runtime = get_effective_runtime_config(db, owner_id=project.owner_id)
         storage = MediaStorageService(runtime)
-        img_media = db.get(MediaAsset, active_img.media_asset_id)
+        img_media = db.get(MediaAsset, active_img.media_asset_id if active_img else previous_frame.media_asset_id)
         if not img_media:
             _fail_job(db, job, scene, "MISSING_MEDIA", "Scene reference media asset missing")
             return
 
         model = job.provider_model or project.video_model
-        if "veo" in model.lower() and "r2v" in model.lower():
+        if not active_img:
+            # The previous clip already ends on this scene's exact opening composition:
+            # build the clip straight from that frame instead of making another image.
+            ref_payload = [storage.prepare_reference_for_flow2api(img_media)]
+            ref_summary = [f"previous_scene_last_frame:{img_media.id}"]
+        elif "veo" in model.lower() and "r2v" in model.lower():
             continuity_refs = assemble_video_continuity_references(
                 db, project=project, scene=scene, current_scene_image=active_img
             )
@@ -534,25 +544,21 @@ def run_scene_video_job(job_id: str) -> None:
         else:
             ref_payload = [storage.prepare_reference_for_flow2api(img_media)]
             ref_summary = [f"scene_image:{img_media.id}"]
-        # Start the next clip from the actual last frame of the previous clip.
-        previous_scene = db.scalars(
-            select(Scene).where(
-                Scene.script_id == scene.script_id,
-                Scene.scene_index < scene.scene_index,
-            ).order_by(Scene.scene_index.desc())
-        ).first()
-        if previous_scene:
-            previous_frame = db.scalars(
-                select(SceneAsset).where(
-                    SceneAsset.scene_id == previous_scene.id,
-                    SceneAsset.asset_role == "continuity_frame",
-                    SceneAsset.is_active.is_(True),
-                ).order_by(SceneAsset.version.desc())
-            ).first()
-            previous_frame_media = db.get(MediaAsset, previous_frame.media_asset_id) if previous_frame else None
-            if previous_frame_media:
-                ref_payload.insert(0, storage.prepare_reference_for_flow2api(previous_frame_media))
-                ref_summary.insert(0, f"previous_scene_last_frame:{previous_frame_media.id}")
+        # Start the next clip from the actual last frame of the previous clip. It becomes
+        # image 1 (the opening composition), so it must be the FIRST reference, ahead of
+        # the continuity anchors assembled by assemble_video_continuity_references.
+        previous_frame_media = db.get(MediaAsset, previous_frame.media_asset_id) if previous_frame else None
+        if previous_frame_media:
+            # Never let the same frame appear twice (e.g. scene image was itself derived).
+            kept = [
+                (ref, label)
+                for ref, label in zip(ref_payload, ref_summary)
+                if not label.endswith(f":{previous_frame_media.id}")
+            ]
+            ref_payload = [ref for ref, _ in kept]
+            ref_summary = [label for _, label in kept]
+            ref_payload.insert(0, storage.prepare_reference_for_flow2api(previous_frame_media))
+            ref_summary.insert(0, f"previous_scene_last_frame:{previous_frame_media.id}")
         base_prompt = _resolve_scene_prompt_text(db, project, scene, "video")
         base_prompt = (
             f"{base_prompt.rstrip()}\n\n"

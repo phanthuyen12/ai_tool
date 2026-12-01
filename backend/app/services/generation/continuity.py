@@ -49,6 +49,43 @@ def get_active_scene_video_asset(db: Session, scene_id: str) -> Optional[SceneAs
     ).first()
 
 
+def get_previous_scene_last_frame(
+    db: Session, scene: Scene, project: Optional[Project] = None, storage: Optional[MediaStorageService] = None
+) -> tuple[Optional[SceneAsset], Optional[str]]:
+    """Ending frame of the previous scene: the next clip's opening image.
+
+    Returns (asset, url). Without a storage service the asset is still returned so
+    callers that only need the media id can use it directly.
+    """
+    previous_scene = db.scalars(
+        select(Scene)
+        .where(
+            Scene.script_id == scene.script_id,
+            Scene.scene_index < scene.scene_index,
+        )
+        .order_by(Scene.scene_index.desc())
+    ).first()
+    if not previous_scene:
+        return None, None
+    frame = db.scalars(
+        select(SceneAsset)
+        .where(
+            SceneAsset.scene_id == previous_scene.id,
+            SceneAsset.asset_role == "continuity_frame",
+            SceneAsset.is_active.is_(True),
+        )
+        .order_by(SceneAsset.version.desc())
+    ).first()
+    if not frame:
+        return None, None
+    url = None
+    if storage is not None:
+        media = db.get(MediaAsset, frame.media_asset_id)
+        if media:
+            url = storage.resolve_access_url(media)
+    return frame, url
+
+
 def assemble_video_continuity_references(
     db: Session, *, project: Project, scene: Scene, current_scene_image: SceneAsset
 ) -> list[tuple[MediaAsset, str]]:

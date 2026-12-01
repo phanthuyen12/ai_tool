@@ -35,6 +35,8 @@ from app.services.generation.continuity import (
     activate_scene_asset_version,
     approve_scene_image,
     get_active_scene_image_asset,
+    get_active_scene_video_asset,
+    get_previous_scene_last_frame,
     validate_master_gate_for_scene,
 )
 from app.services.media_storage.manager import MediaStorageService
@@ -407,6 +409,20 @@ def generate_scene_image(
     db: Session = Depends(get_db),
 ):
     scene, project = _get_owned_scene(db, scene_id, current_user.id)
+
+    # Never spend another generation on a scene that already has its image (and, when
+    # present, its clip): only "Sinh lại ảnh" passes force=true explicitly.
+    if not payload.force:
+        if scene.approval_status != "approved" and get_active_scene_image_asset(db, scene.id) is None and get_previous_scene_last_frame(db, scene)[0]:
+            raise HTTPException(
+                status_code=409,
+                detail="Cảnh trước đã có frame cuối: video cảnh này được tạo trực tiếp từ frame đó, không cần ảnh riêng. Bấm “Sinh lại ảnh” chỉ khi bạn thật sự muốn thêm ảnh cho cảnh này.",
+            )
+        if get_active_scene_image_asset(db, scene.id) and get_active_scene_video_asset(db, scene.id):
+            raise HTTPException(status_code=409, detail="Cảnh này đã có ảnh và video. Bấm “Sinh lại ảnh” nếu bạn thật sự muốn tạo lại.")
+        if get_active_scene_image_asset(db, scene.id) and scene.approval_status == "approved":
+            raise HTTPException(status_code=409, detail="Cảnh này đã có ảnh đã duyệt. Bấm “Sinh lại ảnh” nếu bạn thật sự muốn tạo lại.")
+
     try:
         validate_master_gate_for_scene(db, project, scene)
     except ContinuityGateError as exc:
@@ -456,12 +472,13 @@ def generate_scene_video(
         return _job_to_resp(existing_job)
 
     active_img = get_active_scene_image_asset(db, scene.id)
-    if not active_img:
+    previous_frame, _ = get_previous_scene_last_frame(db, scene)
+    if not active_img and not previous_frame:
         raise HTTPException(
             status_code=409,
-            detail="Generate a reference image for this scene before creating video.",
+            detail="Cảnh này bắt đầu từ frame cuối của cảnh trước: hãy tạo video cảnh trước trước (hoặc sinh ảnh riêng cho cảnh này).",
         )
-    if scene.approval_status != "approved" and not project.auto_approve_master:
+    if active_img and scene.approval_status != "approved" and not project.auto_approve_master:
         raise HTTPException(
             status_code=409,
             detail="Approve this scene's reference image before generating video.",

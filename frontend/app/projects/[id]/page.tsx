@@ -70,7 +70,14 @@ export default function ProjectStudioPage() {
     mutationFn: () => apiFetch<{ id: string; status: string }>(`/projects/${projectId}/auto-produce`, { method: "POST" }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["jobs", projectId] });
-      pushToast({ title: "Đã bắt đầu tự động sản xuất", description: "Ảnh từng cảnh → video → ghép MP4", variant: "success" });
+      pushToast({
+        title: incompleteScenes > 0 ? "Đang tiếp tục các cảnh còn thiếu" : "Đã bắt đầu tự động sản xuất",
+        description:
+          incompleteScenes > 0
+            ? `Bỏ qua cảnh đã có video, làm tiếp ${incompleteScenes} cảnh còn thiếu theo chuỗi frame cuối → frame đầu, rồi ghép MP4`
+            : "Ảnh cảnh 1 → video → frame cuối → video cảnh sau → ghép MP4",
+        variant: "success",
+      });
     },
     onError: (err: unknown) => pushToast({ title: "Không thể chạy tự động", description: err instanceof Error ? err.message : "Sinh kịch bản trước rồi thử lại", variant: "error" }),
   });
@@ -134,7 +141,7 @@ export default function ProjectStudioPage() {
   };
 
   const genImageMutation = useMutation({
-    mutationFn: (sceneId: string) => apiFetch(`/scenes/${sceneId}/generate-image`, { method: "POST" }),
+    mutationFn: (sceneId: string) => apiFetch(`/scenes/${sceneId}/generate-image`, { method: "POST", body: JSON.stringify({ force: true }) }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["scenes", projectId] });
       pushToast({ title: "Đã đưa vào hàng đợi sinh ảnh", variant: "info" });
@@ -164,7 +171,7 @@ export default function ProjectStudioPage() {
   });
 
   const genVideoMutation = useMutation({
-    mutationFn: (sceneId: string) => apiFetch(`/scenes/${sceneId}/generate-video`, { method: "POST" }),
+    mutationFn: (sceneId: string) => apiFetch(`/scenes/${sceneId}/generate-video`, { method: "POST", body: JSON.stringify({ force: true }) }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["scenes", projectId] });
       pushToast({ title: "Đã đưa vào hàng đợi sinh video", variant: "info" });
@@ -213,6 +220,9 @@ export default function ProjectStudioPage() {
 
   const project = projectQuery.data;
   const scenes = scenesQuery.data || [];
+  // Scenes without a clip: auto production resumes exactly from these and never
+  // regenerates finished scenes.
+  const incompleteScenes = scenes.filter((scene) => !scene.video_url).length;
   const expectedAspect = project?.aspect_ratio === "16:9" ? 16 / 9 : project?.aspect_ratio === "1:1" ? 1 : 9 / 16;
   const aspectMismatchScenes = scenes.filter((scene) => {
     const clip = scene.assets.find((asset) => asset.asset_role === "scene_video" && asset.is_active);
@@ -248,7 +258,7 @@ export default function ProjectStudioPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {autoProductionJob ? <button onClick={() => cancelAutoProductionMutation.mutate(autoProductionJob.id)} disabled={cancelAutoProductionMutation.isPending} className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-rose-200 bg-white px-3 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"><Square size={14} />{cancelAutoProductionMutation.isPending ? "Đang dừng..." : "Dừng tự động"}</button> : <button onClick={() => autoProductionMutation.mutate()} disabled={autoProductionMutation.isPending || !scenes.length} title={!scenes.length ? "Sinh kịch bản trước" : undefined} className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-green-700 px-3.5 text-sm font-semibold text-white hover:bg-green-800 disabled:opacity-50"><Film size={16} />{autoProductionMutation.isPending ? "Đang xếp hàng..." : "Tạo toàn bộ & Ghép MP4"}</button>}
+          {autoProductionJob ? <button onClick={() => cancelAutoProductionMutation.mutate(autoProductionJob.id)} disabled={cancelAutoProductionMutation.isPending} className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-rose-200 bg-white px-3 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"><Square size={14} />{cancelAutoProductionMutation.isPending ? "Đang dừng..." : "Dừng tự động"}</button> : <button onClick={() => autoProductionMutation.mutate()} disabled={autoProductionMutation.isPending || !scenes.length} title={!scenes.length ? "Sinh kịch bản trước" : incompleteScenes > 0 ? "Chỉ tiếp tục các cảnh còn thiếu video, các cảnh đã xong không bị tạo lại" : undefined} className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-green-700 px-3.5 text-sm font-semibold text-white hover:bg-green-800 disabled:opacity-50"><Film size={16} />{autoProductionMutation.isPending ? "Đang xếp hàng..." : incompleteScenes > 0 ? `Tiếp tục ${incompleteScenes} cảnh còn thiếu & Ghép MP4` : "Tạo toàn bộ & Ghép MP4"}</button>}
           <button
             onClick={() => {
               if (confirm("Xóa toàn bộ dự án này? Hành động không thể hoàn tác.")) {
@@ -318,7 +328,7 @@ export default function ProjectStudioPage() {
         ) : (
           <>
             <div className="rounded-xl border border-green-200 bg-green-50 px-3.5 py-2.5 text-xs text-green-800">
-              <strong>Continuity Gate:</strong> phải sinh ảnh & duyệt Scene 01 (Master Image) trước, rồi mới sinh được ảnh cho các Scene tiếp theo — để giữ nhân vật/bối cảnh đồng nhất xuyên suốt video.
+              <strong>Continuity Gate:</strong> sinh ảnh & duyệt Scene 01 (Master Image) trước, rồi tạo video tuần tự. Mỗi clip sinh xong sẽ cắt frame cuối làm khung mở đầu cho clip kế tiếp, nên các Scene sau không cần ảnh riêng và chuyển cảnh không bị nhảy hình.
             </div>
             <div className="space-y-3">
               {scenes.map((scene) => (
@@ -449,6 +459,9 @@ function SceneCard({
   const isApproved = scene.approval_status === "approved" || autoApprove;
   const hasVideo = !!scene.video_url;
   const gateBlocked = !scene.is_master_scene && !masterReady;
+  // Scenes 2+ open on the previous clip's last frame, so their clip can be generated
+  // without a still of their own.
+  const videoReady = hasImage && isApproved;
 
   return (
     <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 flex flex-col md:flex-row gap-4">
@@ -530,10 +543,11 @@ function SceneCard({
             </button>
           )}
 
-          {hasImage && isApproved && (
+          {(videoReady || (hasVideo && !hasImage)) && (
             <button
               onClick={onGenVideo}
               disabled={genVideoPending}
+              title={hasImage ? undefined : "Clip này bắt đầu từ frame cuối của cảnh trước"}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 transition"
             >
               <Video className="w-3 h-3 text-green-600" />
@@ -543,7 +557,7 @@ function SceneCard({
         </div>
         <div className="grid gap-2 border-t border-slate-200 pt-3 md:grid-cols-2">
           <label className="text-[11px] font-medium text-slate-600">Góp ý tạo lại ảnh<textarea value={imageSuggestion} onChange={(event) => setImageSuggestion(event.target.value)} rows={2} placeholder="Ví dụ: đổi góc máy sang trung cảnh, giữ nguyên gương mặt và ánh sáng…" className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs" /><button type="button" disabled={!imageSuggestion.trim() || genImagePending || gateBlocked} onClick={() => { onApplySuggestion("image", imageSuggestion); setImageSuggestion(""); }} className="mt-1 rounded-lg border border-green-200 bg-green-50 px-2.5 py-1.5 text-[11px] font-semibold text-green-800 disabled:opacity-40">Lưu góp ý & tạo lại ảnh</button></label>
-          <label className="text-[11px] font-medium text-slate-600">Góp ý tạo lại video<textarea value={videoSuggestion} onChange={(event) => setVideoSuggestion(event.target.value)} rows={2} placeholder="Ví dụ: nói chậm hơn, chuyển lượt thoại tự nhiên, không đổi bối cảnh…" className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs" /><button type="button" disabled={!videoSuggestion.trim() || genVideoPending || !hasImage || !isApproved} onClick={() => { onApplySuggestion("video", videoSuggestion); setVideoSuggestion(""); }} className="mt-1 rounded-lg border border-green-200 bg-green-50 px-2.5 py-1.5 text-[11px] font-semibold text-green-800 disabled:opacity-40">Lưu góp ý & tạo lại video</button></label>
+          <label className="text-[11px] font-medium text-slate-600">Góp ý tạo lại video<textarea value={videoSuggestion} onChange={(event) => setVideoSuggestion(event.target.value)} rows={2} placeholder="Ví dụ: nói chậm hơn, chuyển lượt thoại tự nhiên, không đổi bối cảnh…" className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs" /><button type="button" disabled={!videoSuggestion.trim() || genVideoPending || !videoReady} onClick={() => { onApplySuggestion("video", videoSuggestion); setVideoSuggestion(""); }} className="mt-1 rounded-lg border border-green-200 bg-green-50 px-2.5 py-1.5 text-[11px] font-semibold text-green-800 disabled:opacity-40">Lưu góp ý & tạo lại video</button></label>
         </div>
       </div>
       {previewOpen && scene.video_url && (
