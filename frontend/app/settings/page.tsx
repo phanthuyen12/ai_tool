@@ -51,6 +51,8 @@ export default function SettingsPage() {
   const [flowApiKey, setFlowApiKey] = useState("");
   const [imgTimeout, setImgTimeout] = useState(180);
   const [vidTimeout, setVidTimeout] = useState(900);
+  const [videoFallbackModels, setVideoFallbackModels] = useState("");
+  const [imageFallbackModels, setImageFallbackModels] = useState("");
 
   const [llmProvider, setLlmProvider] = useState("openai_compatible");
   const [llmBaseUrl, setLlmBaseUrl] = useState("https://api.openai.com/v1");
@@ -67,6 +69,12 @@ export default function SettingsPage() {
       if (flow.base_url) setFlowBaseUrl(flow.base_url);
       if (flow.config_json?.image_timeout) setImgTimeout(Number(flow.config_json.image_timeout));
       if (flow.config_json?.video_timeout) setVidTimeout(Number(flow.config_json.video_timeout));
+      const vfb = flow.config_json?.video_fallback_models;
+      if (Array.isArray(vfb)) setVideoFallbackModels(vfb.join(", "));
+      else if (typeof vfb === "string") setVideoFallbackModels(vfb);
+      const ifb = flow.config_json?.image_fallback_models;
+      if (Array.isArray(ifb)) setImageFallbackModels(ifb.join(", "));
+      else if (typeof ifb === "string") setImageFallbackModels(ifb);
     }
     const llm = settingsQuery.data.find((s) => s.provider_key === "script_llm");
     if (llm) {
@@ -101,6 +109,14 @@ export default function SettingsPage() {
           config_json: {
             image_timeout: imgTimeout,
             video_timeout: vidTimeout,
+            video_fallback_models: videoFallbackModels
+              .split(",")
+              .map((m) => m.trim())
+              .filter(Boolean),
+            image_fallback_models: imageFallbackModels
+              .split(",")
+              .map((m) => m.trim())
+              .filter(Boolean),
           },
           is_active: true,
         }),
@@ -322,6 +338,28 @@ export default function SettingsPage() {
               value={vidTimeout}
               onChange={(e) => setVidTimeout(Number(e.target.value))}
               className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-500 mb-1">
+              Model video dự phòng (cách nhau dấu phẩy — tự chuyển khi model chính lỗi hết retry)
+            </label>
+            <input
+              value={videoFallbackModels}
+              onChange={(e) => setVideoFallbackModels(e.target.value)}
+              placeholder="vd: veo-3.1-fast-r2v-8s-portrait, omni-1.2-flash-8s-landscape"
+              className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-500 mb-1">
+              Model ảnh dự phòng (cách nhau dấu phẩy — tự chuyển khi model chính lỗi hết retry)
+            </label>
+            <input
+              value={imageFallbackModels}
+              onChange={(e) => setImageFallbackModels(e.target.value)}
+              placeholder="vd: gemini-3.1-flash-lite-image-portrait-2k"
+              className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 font-mono"
             />
           </div>
         </div>

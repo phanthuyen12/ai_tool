@@ -16,6 +16,9 @@ class EffectiveRuntimeConfig:
     flow2api_image_timeout: int
     flow2api_video_timeout: int
     flow2api_cached_models: list[dict[str, Any]] = field(default_factory=list)
+    # Ordered fallback model ids tried after the primary model repeatedly fails.
+    flow2api_video_fallback_models: list[str] = field(default_factory=list)
+    flow2api_image_fallback_models: list[str] = field(default_factory=list)
 
     script_llm_provider: str = "openai_compatible"
     script_llm_base_url: str = "https://api.openai.com/v1"
@@ -48,6 +51,24 @@ class EffectiveRuntimeConfig:
     default_language: str = "vi-VN"
     default_voice_mode: str = "ai_generated"
     default_voice_description: str = "Natural clear Vietnamese presenter voice"
+
+
+def _coerce_model_list(value: Any) -> list[str]:
+    """Normalize a fallback-model config value (list or comma/newline string) to clean ids."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = value.replace("\n", ",").split(",")
+    elif isinstance(value, (list, tuple)):
+        parts = [str(item) for item in value]
+    else:
+        return []
+    out: list[str] = []
+    for part in parts:
+        model_id = str(part).strip()
+        if model_id and model_id not in out:
+            out.append(model_id)
+    return out
 
 
 def get_effective_runtime_config(db: Session, owner_id: Optional[str] = None) -> EffectiveRuntimeConfig:
@@ -101,6 +122,8 @@ def get_effective_runtime_config(db: Session, owner_id: Optional[str] = None) ->
             cfg.flow2api_video_timeout = int(conf["video_timeout"])
         if isinstance(conf.get("cached_models"), list):
             cfg.flow2api_cached_models = conf["cached_models"]
+        cfg.flow2api_video_fallback_models = _coerce_model_list(conf.get("video_fallback_models"))
+        cfg.flow2api_image_fallback_models = _coerce_model_list(conf.get("image_fallback_models"))
 
     if llm := by_key.get("script_llm"):
         conf = llm.config_json or {}

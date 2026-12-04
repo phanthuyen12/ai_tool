@@ -30,7 +30,20 @@ LANGUAGE_NAMES = {
 }
 
 
-def format_character_rules(character: Optional[Character], rule: Optional[CharacterRule]) -> str:
+LOCKED_CHARACTER_CLAUSE = (
+    "LOCKED CHARACTER: only the single person shown in the character reference image may appear. "
+    "Every frame must show exactly this same person: identical face, bone structure, eyes, skin tone, "
+    "hairstyle and hair color, clothing, and age. Never swap, recast, duplicate, merge, or redesign the "
+    "person - the character must never change between scenes or between the first and last frame of a clip."
+)
+
+
+def format_character_rules(
+    character: Optional[Character],
+    rule: Optional[CharacterRule],
+    *,
+    identity_lock: bool = False,
+) -> str:
     if not character and not rule:
         return "Preserve natural presenter identity, realistic skin tone, and consistent wardrobe."
     parts: list[str] = []
@@ -48,6 +61,8 @@ def format_character_rules(character: Optional[Character], rule: Optional[Charac
             parts.append("Match the facial features and overall look shown in the character reference image.")
         if rule.preserve_hair_and_age:
             parts.append("Preserve original hairstyle and age appearance.")
+        if identity_lock:
+            parts.append(LOCKED_CHARACTER_CLAUSE)
         if rule.clothing_rule:
             parts.append(rule.clothing_rule.rstrip(".") + ".")
         if rule.preserve_skin_and_identity:
@@ -126,6 +141,25 @@ def _format_name_list(names: list[str]) -> str:
     return ", ".join(names[:-1]) + f", and {names[-1]}"
 
 
+_EMPTY_OPENING_ACTION = re.compile(
+    r"\b(enter|enters|entering|walk\s+in|walks\s+in|walking\s+in|step\s+into|steps\s+into|"
+    r"re-?enter|re-?enters|re-?entering|back\s+into\s+(the\s+)?(frame|shot|scene)|"
+    r"return|returns|returning|come\s+back|comes\s+back|re-?appear|re-?appears)\b",
+    re.IGNORECASE,
+)
+
+
+def is_empty_opening(character_action: Optional[str]) -> bool:
+    """True when the scene's action implies the character is NOT in the opening frame.
+
+    A clip whose opening frame is the previous clip's last frame can start with nobody in
+    shot (character already left). If the action then brings the character in, image 1
+    cannot anchor their identity, so the prompt must explicitly cast them from the
+    character reference image instead of letting the model invent anyone.
+    """
+    return bool(_EMPTY_OPENING_ACTION.search(character_action or ""))
+
+
 def _resolve_conversation_participants(project: Project, dialogue_speakers: list[str]) -> list[str]:
     """Return 2-3 participant names when in multi-character conversation mode or multi-speaker dialogue."""
     if 2 <= len(dialogue_speakers) <= 3:
@@ -180,12 +214,17 @@ def build_image_prompt_layers(
             if has_prev_scene
             else ""
         )
+        # The master frame is the room/color reference, but the character must stay the one
+        # from the character reference. Without saying so explicitly, image models tend to
+        # re-use the face of the master frame and recast the scene's character.
         continuity = (
-            "Use the approved master image as the primary continuity reference for both visual identity and color. "
+            "Use the approved master image as the primary continuity reference for the environment and color, "
+            "and use the character reference image as the only source for the person's identity. "
             "Strictly preserve the exact color grading, white balance, color temperature, exposure, contrast, "
             "saturation, and natural skin tones of the master image with zero color shift. "
             "Maintain the same character appearance, same workstation, same office layout, "
             "same lighting and matching camera angle. "
+            "Never copy the face or clothing of the person in the master frame; keep the same person as the character reference. "
             f"Only modify the character's pose according to Scene {scene.scene_index:02d} requirements. "
             f"Do not recreate the environment.{prev_clause}"
         )
@@ -214,7 +253,9 @@ def build_image_prompt_layers(
             f"Create a {style_text} still frame using the provided character and environment references. "
             f"{project.global_rules.strip()}"
         ).strip(),
-        "character_rules": format_character_rules(character, char_rule),
+        "character_rules": format_character_rules(
+            character, char_rule, identity_lock=not is_master_scene
+        ),
         "background_rules": format_background_rules(background),
         "scene_description": (
             f"Scene {scene.scene_index:02d} ({scene.title}): "
@@ -241,10 +282,17 @@ def build_video_prompt_layers(
     character: Optional[Character],
     char_rule: Optional[CharacterRule],
     background: Optional[Background],
+    has_previous_clip: bool = False,
     existing_layers: Optional[dict[str, str]] = None,
     locked_layers: Optional[list[str]] = None,
 ) -> tuple[dict[str, str], str]:
-    """Build Prompt B (Video Generation) with 8 configurable layers."""
+    """Build Prompt B (Video Generation) with 8 configurable layers.
+
+    has_previous_clip=True means image 1 is the last frame of the previous clip (the
+    opening frame of this clip), which needs its own identity/clothing lock because a
+    frame taken while the character leaves or is partially out of shot can otherwise
+    make the model invent a different person.
+    """
     lang_label = LANGUAGE_NAMES.get(project.language, project.language)
     voice_desc = (
         (project.timeline_config_json or {}).get("voice_description")
@@ -309,6 +357,7 @@ def build_video_prompt_layers(
         "no distorted hands or extra fingers",
         "no morphing objects or limbs",
         "no unnatural physics",
+        "no face swap, no recast or mid-clip identity change",
     ]
     if is_multi_person_dialogue:
         neg_parts = [item for item in neg_parts if item != "no extra characters"]
@@ -337,6 +386,27 @@ def build_video_prompt_layers(
         if "veo" in (project.video_model or "").lower() and "r2v" in (project.video_model or "").lower()
         else "Preserve the original character appearance, clothing, background layout, camera position, and lighting as closely as possible throughout the clip."
     ) + color_lock_clause
+    if has_previous_clip and not is_multi_person_dialogue:
+        continuity_text += (
+            " Opening-frame identity: image 1 is only the previous clip's final frame, which may show the character "
+            "partly out of frame, turned away, or in motion (even fully out of shot, or with nobody in the frame). "
+            "Treat it as a spatial, lighting and framing anchor only. The character reference image is the ONLY source "
+            "for the person's identity: whenever the character is visible - including walking into or re-entering the "
+            "frame - use exactly that face, hair, body, and clothing from the character reference. Keep the SAME person "
+            "and the same room, and reconcile them so the clip reads as one continuous take of that exact person - never "
+            "replace the character with a different person just because the opening frame shows less of the face, the "
+            "body, or nobody at all."
+        )
+        if is_empty_opening(scene.character_action):
+            continuity_text += (
+                " Empty-opening cast lock: image 1 contains no person, which is expected - do NOT cast anyone from the "
+                "background, reflections, background subjects, or props, and do NOT invent a stranger. If the action "
+                "requires the character, the ONE character from the character reference image enters the frame "
+                "naturally (from a side edge, past the camera, or by stepping into view), and their face, hair, skin "
+                "tone, body build, and clothing must exactly match that character reference image and the approved "
+                "master image - not a new person. If the action keeps the character out of frame, keep the frame empty "
+                "of people; do not substitute a stand-in character."
+            )
     if is_multi_person_dialogue:
         continuity_text += (
             f" Show all {len(participants)} seated participants ({participants_text}) together in the same scene; "
@@ -359,7 +429,9 @@ def build_video_prompt_layers(
             "Animate the supplied approved reference image. "
             f"{project.global_rules.strip()}"
         ).strip(),
-        "character_rules": format_character_rules(character, char_rule),
+        "character_rules": format_character_rules(
+            character, char_rule, identity_lock=not is_multi_person_dialogue
+        ),
         "background_rules": (
             "Preserve the exact background environment, workstation, lighting, color grading, white balance, "
             "exposure, contrast, and framing from the reference image without any tint or brightness drift."

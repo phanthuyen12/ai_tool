@@ -31,12 +31,15 @@ from app.models.entities import (
     ScenePrompt,
 )
 from app.services.flow2api.client import Flow2APIClient
+from app.services.flow2api.model_fallback import plan_model_candidates
 from app.services.flow2api.parser import Flow2APIUpstreamError, classify_flow2api_error
 from app.services.generation.continuity import (
     ContinuityGateError,
     assemble_video_continuity_references,
     activate_scene_asset_version,
     assemble_continuity_references,
+    assemble_image_enhance_references,
+    ensure_character_identity_reference,
     evaluate_image_continuity,
     get_active_scene_image_asset,
     get_active_scene_video_asset,
@@ -48,9 +51,16 @@ from app.services.prompt_builder.builder import (
     adjust_video_prompt_for_audio_filter_retry,
     build_image_prompt_layers,
     build_video_prompt_layers,
+    is_empty_opening,
 )
 from app.services.provider_config import get_effective_runtime_config
-from app.services.video_editor.composer import TimelineClipInput, aspect_ratio_matches, compose_timeline_video
+from app.services.video_editor.composer import (
+    COLOR_EXTRA_GAIN,
+    COLOR_STRENGTH,
+    TimelineClipInput,
+    aspect_ratio_matches,
+    compose_timeline_video,
+)
 from app.workers.broker import redis_broker  # noqa: F401  Ensure broker configured
 
 logger = logging.getLogger(__name__)
@@ -285,6 +295,18 @@ def run_scene_image_job(job_id: str) -> None:
             return
 
         prompt_text = _resolve_scene_prompt_text(db, project, scene, "image")
+        if any(label.startswith("current_scene_") for label in ref_summary):
+            # Regenerating an existing scene image: image 1 IS this scene's current approved
+            # image. Lock its composition so the model refines the same shot instead of
+            # re-staging from the master/previous frame (source of mismatched renders).
+            prompt_text = (
+                f"{prompt_text.rstrip()}\n\n"
+                "SCENE IMAGE LOCK: image 1 is this scene's current image and defines the exact composition. "
+                "Keep the same framing, camera angle, room layout, object positions, pose and lighting as image 1; "
+                "apply only the requested scene description / fixes. The other reference images are identity, "
+                "environment and color anchors only - do NOT copy the layout or pose from them, do NOT merge or "
+                "overlay images, and do NOT place the scene inside the reference portrait/background."
+            )
         model = job.provider_model or project.image_model
         client = Flow2APIClient(
             base_url=runtime.flow2api_base_url,
@@ -303,93 +325,129 @@ def run_scene_image_job(job_id: str) -> None:
         result_url: Optional[str] = None
         raw_content = ""
 
+        # Ordered models: primary first, then fallbacks for the same aspect ratio.
+        primary_model = model
+        model_candidates = plan_model_candidates(
+            kind="image",
+            primary_model=model,
+            aspect_ratio=project.aspect_ratio,
+            configured_fallbacks=runtime.flow2api_image_fallback_models,
+            live_models=runtime.flow2api_cached_models,
+        )
+        model_queue = [model, *model_candidates]
+
         with distributed_concurrency_slot(
             "image", runtime.worker_image_concurrency, runtime.worker_request_delay_seconds
         ):
             max_loops = max(1, job.max_attempts)
-            for attempt in range(1, max_loops + 1):
-                # Refresh cancellation check
-                db.refresh(job)
-                if job.status == "cancelled":
-                    return
-                job.attempt_count = attempt
-                job.heartbeat_at = datetime.now(timezone.utc)
-                db.commit()
-
-                started_ms = int(time.monotonic() * 1000)
-                try:
-                    def _on_prog(msg: str, pct: int) -> None:
-                        publish_job_event(
-                            job.id,
-                            "progress",
-                            {"status": "running", "progress_percent": pct, "status_message": msg},
-                        )
-
-                    res = client.generate_image(
-                        model=model,
-                        prompt=prompt_text,
-                        references=references,
-                        stream=True,
-                        on_progress=_on_prog,
-                    )
-                    result_url = res["url"]
-                    raw_content = res.get("raw_content", "")
-                    duration_ms = int(time.monotonic() * 1000) - started_ms
-                    db.add(
-                        GenerationAttempt(
-                            job_id=job.id,
-                            attempt_number=attempt,
-                            model_used=model,
-                            prompt_sent=prompt_text,
-                            reference_summary_json=ref_summary,
-                            http_status=200,
-                            response_excerpt=raw_content[:500],
-                            duration_ms=duration_ms,
-                            status="succeeded",
-                        )
-                    )
-                    db.commit()
-                    break
-                except Flow2APIUpstreamError as exc:
-                    last_err = exc
-                    duration_ms = int(time.monotonic() * 1000) - started_ms
-                    decision = classify_flow2api_error(
-                        status_code=exc.status_code, message=str(exc)
-                    )
-                    can_retry = decision.retryable and attempt <= decision.max_retries and attempt < max_loops
-                    db.add(
-                        GenerationAttempt(
-                            job_id=job.id,
-                            attempt_number=attempt,
-                            model_used=model,
-                            prompt_sent=prompt_text,
-                            reference_summary_json=ref_summary,
-                            http_status=exc.status_code,
-                            upstream_error_code=decision.error_code,
-                            error_message=decision.user_message,
-                            response_excerpt=exc.response_excerpt[:500],
-                            duration_ms=duration_ms,
-                            status="retried" if can_retry else "failed",
-                        )
-                    )
-                    db.commit()
-                    if not can_retry:
-                        _fail_job(db, job, scene, decision.error_code, decision.user_message)
-                        return
-                    wait_sec = decision.backoff_seconds * attempt
-                    job.status_message = f"Retrying after {wait_sec}s ({decision.error_code})"
+            for model_index, active_model in enumerate(model_queue):
+                if model_index > 0:
+                    model = active_model
+                    last_err = None
+                    job.provider_model = model
+                    job.status_message = f"Switching to fallback image model ({model})"
                     db.commit()
                     publish_job_event(
                         job.id,
                         "retrying",
-                        {"status": "running", "progress_percent": 20, "status_message": job.status_message},
+                        {
+                            "status": "running",
+                            "progress_percent": 16,
+                            "status_message": f"Retrying with fallback image model ({model})...",
+                        },
                     )
-                    time.sleep(wait_sec)
+
+                for attempt in range(1, max_loops + 1):
+                    # Refresh cancellation check
+                    db.refresh(job)
+                    if job.status == "cancelled":
+                        return
+                    job.attempt_count = attempt
+                    job.heartbeat_at = datetime.now(timezone.utc)
+                    db.commit()
+
+                    started_ms = int(time.monotonic() * 1000)
+                    try:
+                        def _on_prog(msg: str, pct: int) -> None:
+                            publish_job_event(
+                                job.id,
+                                "progress",
+                                {"status": "running", "progress_percent": pct, "status_message": msg},
+                            )
+
+                        res = client.generate_image(
+                            model=model,
+                            prompt=prompt_text,
+                            references=references,
+                            stream=True,
+                            on_progress=_on_prog,
+                        )
+                        result_url = res["url"]
+                        raw_content = res.get("raw_content", "")
+                        duration_ms = int(time.monotonic() * 1000) - started_ms
+                        db.add(
+                            GenerationAttempt(
+                                job_id=job.id,
+                                attempt_number=attempt,
+                                model_used=model,
+                                prompt_sent=prompt_text,
+                                reference_summary_json=ref_summary,
+                                http_status=200,
+                                response_excerpt=raw_content[:500],
+                                duration_ms=duration_ms,
+                                status="succeeded",
+                            )
+                        )
+                        db.commit()
+                        break
+                    except Flow2APIUpstreamError as exc:
+                        last_err = exc
+                        duration_ms = int(time.monotonic() * 1000) - started_ms
+                        decision = classify_flow2api_error(
+                            status_code=exc.status_code, message=str(exc)
+                        )
+                        can_retry = decision.retryable and attempt <= decision.max_retries and attempt < max_loops
+                        db.add(
+                            GenerationAttempt(
+                                job_id=job.id,
+                                attempt_number=attempt,
+                                model_used=model,
+                                prompt_sent=prompt_text,
+                                reference_summary_json=ref_summary,
+                                http_status=exc.status_code,
+                                upstream_error_code=decision.error_code,
+                                error_message=decision.user_message,
+                                response_excerpt=exc.response_excerpt[:500],
+                                duration_ms=duration_ms,
+                                status="retried" if can_retry else "failed",
+                            )
+                        )
+                        db.commit()
+                        if not can_retry:
+                            break
+                        wait_sec = decision.backoff_seconds * attempt
+                        job.status_message = f"Retrying after {wait_sec}s ({decision.error_code})"
+                        db.commit()
+                        publish_job_event(
+                            job.id,
+                            "retrying",
+                            {"status": "running", "progress_percent": 20, "status_message": job.status_message},
+                        )
+                        time.sleep(wait_sec)
+
+                if result_url:
+                    break
 
         if not result_url:
             msg = str(last_err) if last_err else "Image generation produced no URL"
             _fail_job(db, job, scene, "NO_OUTPUT", msg)
             return
+
+        if model != primary_model:
+            # Keep the model that actually worked for the next images/scenes.
+            project.image_model = model
+            db.commit()
+        image_fallback_model_used = model if model != primary_model else None
 
         # Immediately download from temporary Flow2API /tmp URL into persistent storage
         publish_job_event(
@@ -452,6 +510,7 @@ def run_scene_image_job(job_id: str) -> None:
             "asset_url": storage.resolve_access_url(media_asset),
             "width": media_asset.width,
             "height": media_asset.height,
+            **({"fallback_model_used": image_fallback_model_used} if image_fallback_model_used else {}),
         }
         db.commit()
         publish_job_event(
@@ -475,6 +534,42 @@ def run_scene_image_job(job_id: str) -> None:
             pass
     finally:
         db.close()
+
+
+def build_video_reference_anchors(
+    db: Session,
+    *,
+    project: Project,
+    scene: Scene,
+    active_img: Optional[SceneAsset],
+    scene_media: Optional[MediaAsset],
+    previous_frame_media: Optional[MediaAsset],
+) -> list[tuple[MediaAsset, str]]:
+    """Ordered video references; image 1 is the previous clip's last frame for a seamless cut.
+
+    Priority: previous clip's final frame -> scene's approved image -> master -> character.
+    The character portrait is never placed ahead of the opening frame (which previously made
+    clips animate the portrait instead of continuing the story).
+    """
+    base = (
+        assemble_video_continuity_references(
+            db, project=project, scene=scene, current_scene_image=active_img
+        )
+        if active_img is not None
+        else []
+    )
+    opening: list[tuple[MediaAsset, str]] = []
+    if previous_frame_media is not None:
+        opening = [(previous_frame_media, "previous_scene_last_frame")]
+    elif active_img is not None and scene_media is not None:
+        opening = [(scene_media, "scene_image")]
+    opening_id = opening[0][0].id if opening else None
+    rest = [item for item in base if item[0].id != opening_id]
+    anchors = opening + rest
+    anchors = ensure_character_identity_reference(
+        db, project=project, scene=scene, references=anchors
+    )
+    return anchors[:4]
 
 
 @dramatiq.actor(max_retries=0, time_limit=1_200_000)
@@ -530,36 +625,117 @@ def run_scene_video_job(job_id: str) -> None:
             return
 
         model = job.provider_model or project.video_model
-        if not active_img:
-            # The previous clip already ends on this scene's exact opening composition:
-            # build the clip straight from that frame instead of making another image.
-            ref_payload = [storage.prepare_reference_for_flow2api(img_media)]
-            ref_summary = [f"previous_scene_last_frame:{img_media.id}"]
-        elif "veo" in model.lower() and "r2v" in model.lower():
-            continuity_refs = assemble_video_continuity_references(
-                db, project=project, scene=scene, current_scene_image=active_img
-            )
-            ref_payload = [storage.prepare_reference_for_flow2api(media) for media, _ in continuity_refs]
-            ref_summary = [f"{label}:{media.id}" for media, label in continuity_refs]
-        else:
-            ref_payload = [storage.prepare_reference_for_flow2api(img_media)]
-            ref_summary = [f"scene_image:{img_media.id}"]
-        # Start the next clip from the actual last frame of the previous clip. It becomes
-        # image 1 (the opening composition), so it must be the FIRST reference, ahead of
-        # the continuity anchors assembled by assemble_video_continuity_references.
+        # Reference priority (image 1 opens the clip):
+        #   1. The previous clip's ACTUAL last frame (cut from its video) - this is what makes
+        #      scene N continue seamlessly from scene N-1.
+        #   2. The scene's own approved image (the composition/pose for this scene).
+        #   3. Master image + character portrait as identity/environment/color anchors.
+        # The previous frame must be FIRST (image 1), while the character portrait must NOT
+        # jump ahead of it or of the scene image (that made clips animate the portrait).
         previous_frame_media = db.get(MediaAsset, previous_frame.media_asset_id) if previous_frame else None
-        if previous_frame_media:
-            # Never let the same frame appear twice (e.g. scene image was itself derived).
-            kept = [
-                (ref, label)
-                for ref, label in zip(ref_payload, ref_summary)
-                if not label.endswith(f":{previous_frame_media.id}")
-            ]
-            ref_payload = [ref for ref, _ in kept]
-            ref_summary = [label for _, label in kept]
-            ref_payload.insert(0, storage.prepare_reference_for_flow2api(previous_frame_media))
-            ref_summary.insert(0, f"previous_scene_last_frame:{previous_frame_media.id}")
+        continuity_refs = build_video_reference_anchors(
+            db,
+            project=project,
+            scene=scene,
+            active_img=active_img,
+            scene_media=img_media,
+            previous_frame_media=previous_frame_media,
+        )
+        ref_payload = [storage.prepare_reference_for_flow2api(media) for media, _ in continuity_refs]
+        ref_summary = [f"{label}:{media.id}" for media, label in continuity_refs]
+        has_character_ref = any(
+            label.startswith("character_") or label.startswith("conversation_char_")
+            for _, label in continuity_refs
+        )
         base_prompt = _resolve_scene_prompt_text(db, project, scene, "video")
+        if previous_frame_media:
+            # image 1 = the previous clip's last frame (cut from its video) so this clip
+            # continues seamlessly. The scene's own approved image (image 2, when present)
+            # gives this scene's exact composition/pose; master + character follow as
+            # identity / environment / color anchors.
+            scene_image_index = "image 2" if active_img else None
+            character_ref_clause = (
+                "The supplied character reference image is the ONLY source for who the character is. "
+                "Whenever the character is visible - including walking into frame or reappearing after being "
+                "out of shot - render exactly that person from the character reference, never the person who "
+                "happens to be in image 1 and never a new invented face. "
+                if has_character_ref
+                else ""
+            )
+            scene_clause = (
+                f"{scene_image_index} is this scene's approved image: use it for this scene's exact action, pose, "
+                "subject placement and framing after the opening moment, and keep it consistent with image 1. "
+                if active_img
+                else ""
+            )
+            empty_opening_clause = (
+                " EMPTY OPENING FRAME: image 1 shows no person, which is expected. Do not cast anyone from the "
+                "background, reflections, background subjects, or props, and do not invent a stranger. The ONE "
+                "character from the character reference image (identical face, hair, skin tone, body build, and "
+                "clothing, matching the approved master) enters the frame naturally and continues the action. If "
+                "the action keeps the character out of frame, keep the frame free of people - never substitute a "
+                "stand-in."
+                if has_character_ref and is_empty_opening(scene.character_action)
+                else ""
+            )
+            base_prompt = (
+                f"{base_prompt.rstrip()}\n\n"
+                "SEAMLESS CONTINUATION LOCK: image 1 is the EXACT final frame of the previous clip and MUST be the "
+                "first frame of this clip - start precisely from that composition, framing, lighting, colors, pose "
+                "and object positions so the two clips join with no visible cut, jump, or shift. It is only a "
+                "spatial / lighting / clothing anchor, not a portrait of a new person. "
+                f"{scene_clause}"
+                "The remaining images are appearance, identity and color anchors only (approved master = same "
+                "room/lighting/color grading, character = same person); do NOT cut to them, blend them into the "
+                "opening frame, create a collage/split screen, or restage the shot around them. Keep this clip "
+                "visually identical in person, wardrobe, set, lighting and color grading to the approved master "
+                "and the neighbouring scenes so the whole video is one consistent take. "
+                f"{character_ref_clause}"
+                "Whoever appears in this clip must be exactly the same character as the supplied identity "
+                "reference (or, when no character reference is available, exactly the same person as the earlier "
+                "frames of this story): identical face, bone structure, eyes, skin tone, hairstyle, hair color, "
+                "age, body build, and identical clothing. If image 1 shows the character partly out of frame, "
+                "turned away, or in motion - or not visible at all - keep their exact identity and clothing and "
+                "simply continue their movement naturally into the scene: when they enter or re-enter the frame "
+                "they must be that same person. Never invent, replace, or recast the character with a different "
+                "person, and never change their face, hair, or outfit during the clip."
+                f"{empty_opening_clause}"
+            )
+        elif active_img:
+            character_ref_clause = (
+                "The supplied character reference image is the ONLY source for who the character is. "
+                "Whenever the character is visible - including walking into frame or reappearing after being "
+                "out of shot - render exactly that person from the character reference, never a new invented face. "
+                if has_character_ref
+                else ""
+            )
+            empty_opening_clause = (
+                " EMPTY OPENING FRAME: image 1 shows no person, which is expected. Do not cast anyone from the "
+                "background, reflections, background subjects, or props, and do not invent a stranger. The ONE "
+                "character from the character reference image (identical face, hair, skin tone, body build, and "
+                "clothing, matching the approved master) enters the frame naturally and continues the action. If "
+                "the action keeps the character out of frame, keep the frame free of people - never substitute a "
+                "stand-in."
+                if has_character_ref and is_empty_opening(scene.character_action)
+                else ""
+            )
+            base_prompt = (
+                f"{base_prompt.rstrip()}\n\n"
+                "OPENING-FRAME LOCK: image 1 is the approved scene image and is the EXACT first frame of this clip - "
+                "reproduce its composition, framing, subjects, pose, props, set, lighting and colors unchanged, then "
+                "animate only the requested action from that exact frame. The other supplied images are appearance, "
+                "identity and color anchors only (approved master = same room/lighting/color grading, character = same "
+                "person); do NOT cut to them, blend them into image 1, create a collage/split screen, or restage the "
+                "shot around them. Keep this clip visually identical in person, wardrobe, set, lighting and color "
+                "grading to the approved master and the neighbouring scenes so the whole video is one consistent take. "
+                f"{character_ref_clause}"
+                "Whoever appears in this clip must be exactly the same character as the supplied identity "
+                "reference (or, when no character reference is available, exactly the same person as image 1): "
+                "identical face, bone structure, eyes, skin tone, hairstyle, hair color, age, body build, and "
+                "identical clothing. Never invent, replace, or recast the character with a different person, and "
+                "never change their face, hair, or outfit during the clip."
+                f"{empty_opening_clause}"
+            )
         base_prompt = (
             f"{base_prompt.rstrip()}\n\n"
             "STRICT VISUAL LOCK: Reproduce only the people, objects, set, and visual elements already present in the supplied opening reference. "
@@ -593,98 +769,145 @@ def run_scene_video_job(job_id: str) -> None:
         last_err: Optional[Flow2APIUpstreamError] = None
         current_prompt = base_prompt
 
+        # Ordered models: primary first, then configured/live fallbacks for the same
+        # aspect ratio. After the primary exhausts its retries, the next model is tried
+        # so a single unavailable model does not fail the scene or automatic production.
+        attempted_models: list[str] = [model]
+        model_candidates = plan_model_candidates(
+            kind="video",
+            primary_model=model,
+            aspect_ratio=project.aspect_ratio,
+            configured_fallbacks=runtime.flow2api_video_fallback_models,
+            live_models=runtime.flow2api_cached_models,
+        )
+        model_queue = [model, *model_candidates]
+
         with distributed_concurrency_slot(
             "video", runtime.worker_video_concurrency, runtime.worker_request_delay_seconds
         ):
             max_loops = max(1, job.max_attempts)
-            for attempt in range(1, max_loops + 1):
-                db.refresh(job)
-                if job.status == "cancelled":
-                    return
-                job.attempt_count = attempt
-                job.heartbeat_at = datetime.now(timezone.utc)
-                db.commit()
-
-                started_ms = int(time.monotonic() * 1000)
-                try:
-                    def _on_prog(msg: str, pct: int) -> None:
-                        publish_job_event(
-                            job.id,
-                            "progress",
-                            {"status": "running", "progress_percent": pct, "status_message": msg},
-                        )
-
-                    res = client.generate_video(
-                        model=model,
-                        prompt=current_prompt,
-                        references=ref_payload,
-                        stream=True,
-                        on_progress=_on_prog,
+            for model_index, active_model in enumerate(model_queue):
+                if model_index > 0:
+                    # Move to the next fallback model for the remaining attempts.
+                    model = active_model
+                    attempted_models.append(model)
+                    last_err = None
+                    current_prompt = base_prompt
+                    job.provider_model = model
+                    previous_err = job.error_message
+                    job.status_message = (
+                        f"Switching to fallback model ({model})"
+                        + (f" after {previous_err}" if previous_err else "")
                     )
-                    video_url = res["url"]
-                    flow_media_id = res.get("media_id")
-                    duration_ms = int(time.monotonic() * 1000) - started_ms
-                    db.add(
-                        GenerationAttempt(
-                            job_id=job.id,
-                            attempt_number=attempt,
-                            model_used=model,
-                            prompt_sent=current_prompt,
-                            reference_summary_json=ref_summary,
-                            http_status=200,
-                            response_excerpt=(res.get("raw_content") or "")[:500],
-                            duration_ms=duration_ms,
-                            status="succeeded",
-                        )
-                    )
-                    db.commit()
-                    break
-                except Flow2APIUpstreamError as exc:
-                    last_err = exc
-                    duration_ms = int(time.monotonic() * 1000) - started_ms
-                    decision = classify_flow2api_error(
-                        status_code=exc.status_code, message=str(exc)
-                    )
-                    can_retry = decision.retryable and attempt <= decision.max_retries and attempt < max_loops
-                    db.add(
-                        GenerationAttempt(
-                            job_id=job.id,
-                            attempt_number=attempt,
-                            model_used=model,
-                            prompt_sent=current_prompt,
-                            reference_summary_json=ref_summary,
-                            http_status=exc.status_code,
-                            upstream_error_code=decision.error_code,
-                            error_message=decision.user_message,
-                            response_excerpt=exc.response_excerpt[:500],
-                            duration_ms=duration_ms,
-                            status="retried" if can_retry else "failed",
-                        )
-                    )
-                    db.commit()
-                    if not can_retry:
-                        _fail_job(db, job, scene, decision.error_code, decision.user_message)
-                        return
-
-                    if decision.adjust_audio_prompt:
-                        current_prompt = adjust_video_prompt_for_audio_filter_retry(
-                            base_prompt, attempt + 1, keep_dialogue=keep_dialogue
-                        )
-
-                    wait_sec = decision.backoff_seconds * attempt
-                    job.status_message = f"Retrying after {wait_sec}s ({decision.error_code})"
                     db.commit()
                     publish_job_event(
                         job.id,
                         "retrying",
-                        {"status": "running", "progress_percent": 18, "status_message": job.status_message},
+                        {
+                            "status": "running",
+                            "progress_percent": 12,
+                            "status_message": f"Retrying with fallback model ({model})...",
+                        },
                     )
-                    time.sleep(wait_sec)
+
+                for attempt in range(1, max_loops + 1):
+                    db.refresh(job)
+                    if job.status == "cancelled":
+                        return
+                    job.attempt_count = attempt
+                    job.heartbeat_at = datetime.now(timezone.utc)
+                    db.commit()
+
+                    started_ms = int(time.monotonic() * 1000)
+                    try:
+                        def _on_prog(msg: str, pct: int) -> None:
+                            publish_job_event(
+                                job.id,
+                                "progress",
+                                {"status": "running", "progress_percent": pct, "status_message": msg},
+                            )
+
+                        res = client.generate_video(
+                            model=model,
+                            prompt=current_prompt,
+                            references=ref_payload,
+                            stream=True,
+                            on_progress=_on_prog,
+                        )
+                        video_url = res["url"]
+                        flow_media_id = res.get("media_id")
+                        duration_ms = int(time.monotonic() * 1000) - started_ms
+                        db.add(
+                            GenerationAttempt(
+                                job_id=job.id,
+                                attempt_number=attempt,
+                                model_used=model,
+                                prompt_sent=current_prompt,
+                                reference_summary_json=ref_summary,
+                                http_status=200,
+                                response_excerpt=(res.get("raw_content") or "")[:500],
+                                duration_ms=duration_ms,
+                                status="succeeded",
+                            )
+                        )
+                        db.commit()
+                        break
+                    except Flow2APIUpstreamError as exc:
+                        last_err = exc
+                        duration_ms = int(time.monotonic() * 1000) - started_ms
+                        decision = classify_flow2api_error(
+                            status_code=exc.status_code, message=str(exc)
+                        )
+                        can_retry = decision.retryable and attempt <= decision.max_retries and attempt < max_loops
+                        db.add(
+                            GenerationAttempt(
+                                job_id=job.id,
+                                attempt_number=attempt,
+                                model_used=model,
+                                prompt_sent=current_prompt,
+                                reference_summary_json=ref_summary,
+                                http_status=exc.status_code,
+                                upstream_error_code=decision.error_code,
+                                error_message=decision.user_message,
+                                response_excerpt=exc.response_excerpt[:500],
+                                duration_ms=duration_ms,
+                                status="retried" if can_retry else "failed",
+                            )
+                        )
+                        db.commit()
+                        if not can_retry:
+                            # Stop this model; the outer loop may move to a fallback.
+                            break
+
+                        if decision.adjust_audio_prompt:
+                            current_prompt = adjust_video_prompt_for_audio_filter_retry(
+                                base_prompt, attempt + 1, keep_dialogue=keep_dialogue
+                            )
+
+                        wait_sec = decision.backoff_seconds * attempt
+                        job.status_message = f"Retrying after {wait_sec}s ({decision.error_code})"
+                        db.commit()
+                        publish_job_event(
+                            job.id,
+                            "retrying",
+                            {"status": "running", "progress_percent": 18, "status_message": job.status_message},
+                        )
+                        time.sleep(wait_sec)
+
+                if video_url:
+                    break
 
         if not video_url:
             msg = str(last_err) if last_err else "Video generation produced no URL"
             _fail_job(db, job, scene, "NO_OUTPUT", msg)
             return
+
+        fallback_model_used = model if model != attempted_models[0] else None
+        if fallback_model_used:
+            # A fallback model succeeded: persist it on the project so the next scenes
+            # (and future runs) keep using the model that actually works.
+            project.video_model = fallback_model_used
+            db.commit()
 
         publish_job_event(
             job.id,
@@ -772,6 +995,7 @@ def run_scene_video_job(job_id: str) -> None:
             "asset_url": storage.resolve_access_url(media_asset),
             "actual_duration_sec": media_asset.duration_seconds,
             "flow_media_id": flow_media_id,
+            **({"fallback_model_used": fallback_model_used} if fallback_model_used else {}),
         }
         db.commit()
         publish_job_event(
@@ -791,6 +1015,231 @@ def run_scene_video_job(job_id: str) -> None:
             scene = db.get(Scene, job.scene_id) if job and job.scene_id else None
             if job:
                 _fail_job(db, job, scene, "WORKER_EXCEPTION", str(exc))
+        except Exception:
+            pass
+    finally:
+        db.close()
+
+
+ENHANCE_IMAGE_PROMPT = (
+    "IMAGE RESTORATION ONLY. Re-render the supplied reference image (image 1) as a clean, sharp, "
+    "high-quality still. Keep the exact same composition, framing, subject positions, pose, gestures, "
+    "props, background, camera angle, perspective and crop: do NOT reframe, re-stage, add, remove or "
+    "move anything, and do NOT invent new people or objects. Only improve image quality: restore the "
+    "original natural colors (no dark, muddy, or crushed shadows), correct white balance, exposure, "
+    "contrast and saturation to a clean balanced look, remove heavy color casts, sensor noise and "
+    "compression artifacts, and make edges and faces sharp and detailed. EVERYONE visible (including "
+    "partly cropped or blurred people) must keep exactly the same identity and clothing as in image 1. "
+    "For a partly cut-off person or object at the frame edge, complete only that small cut-off area in "
+    "the same style; keep all other areas unchanged. Output a single still image at the reference's "
+    "aspect ratio."
+)
+
+
+@dramatiq.actor(max_retries=0, time_limit=1_200_000)
+def run_scene_image_enhance_job(job_id: str) -> None:
+    """Restore/beautify a scene's opening still before the video model animates it.
+
+    Video models degrade and darken the opening frame when it comes from a cropped last frame.
+    This re-renders the same composition at full quality and stores it as the scene's image
+    only when it succeeds; on failure the original frame is kept so the pipeline can proceed.
+    """
+    cleanup_stale_temp_dirs()
+    db = SessionLocal()
+    try:
+        job = claim_job_atomically(db, job_id)
+        if not job:
+            return
+        scene = db.get(Scene, job.scene_id) if job.scene_id else None
+        project = db.get(Project, job.project_id)
+        if not scene or not project:
+            _fail_job(db, job, scene, "NOT_FOUND", "Project or Scene no longer exists", scene_fail_status="draft")
+            return
+
+        refs = assemble_image_enhance_references(db, project=project, scene=scene)
+        if not refs:
+            _fail_job(
+                db, job, scene, "MISSING_SCENE_IMAGE",
+                "No opening frame available to restore for this scene.", scene_fail_status="draft",
+            )
+            return
+
+        runtime = get_effective_runtime_config(db, owner_id=project.owner_id)
+        storage = MediaStorageService(runtime)
+        ref_payload: list[str] = []
+        ref_summary: list[str] = []
+        for media_id, label in refs:
+            media = db.get(MediaAsset, media_id)
+            if not media:
+                continue
+            ref_payload.append(storage.prepare_reference_for_flow2api(media))
+            ref_summary.append(f"{label}:{media.id}")
+
+        model = job.provider_model or project.image_model
+        client = Flow2APIClient(
+            base_url=runtime.flow2api_base_url,
+            api_key=runtime.flow2api_api_key,
+            image_timeout=runtime.flow2api_image_timeout,
+            video_timeout=runtime.flow2api_video_timeout,
+        )
+        publish_job_event(
+            job.id,
+            "running",
+            {"status": "running", "progress_percent": 15, "status_message": f"Restoring image ({model})..."},
+        )
+
+        result_url: Optional[str] = None
+        last_err: Optional[Flow2APIUpstreamError] = None
+        with distributed_concurrency_slot(
+            "image", runtime.worker_image_concurrency, runtime.worker_request_delay_seconds
+        ):
+            max_loops = max(1, job.max_attempts)
+            for attempt in range(1, max_loops + 1):
+                db.refresh(job)
+                if job.status == "cancelled":
+                    return
+                job.attempt_count = attempt
+                job.heartbeat_at = datetime.now(timezone.utc)
+                db.commit()
+                started_ms = int(time.monotonic() * 1000)
+                try:
+                    def _on_prog(msg: str, pct: int) -> None:
+                        publish_job_event(
+                            job.id, "progress", {"status": "running", "progress_percent": pct, "status_message": msg}
+                        )
+
+                    res = client.generate_image(
+                        model=model,
+                        prompt=ENHANCE_IMAGE_PROMPT,
+                        references=ref_payload,
+                        stream=True,
+                        on_progress=_on_prog,
+                    )
+                    result_url = res["url"]
+                    db.add(
+                        GenerationAttempt(
+                            job_id=job.id,
+                            attempt_number=attempt,
+                            model_used=model,
+                            prompt_sent=ENHANCE_IMAGE_PROMPT,
+                            reference_summary_json=ref_summary,
+                            http_status=200,
+                            response_excerpt=(res.get("raw_content") or "")[:500],
+                            duration_ms=int(time.monotonic() * 1000) - started_ms,
+                            status="succeeded",
+                        )
+                    )
+                    db.commit()
+                    break
+                except Flow2APIUpstreamError as exc:
+                    last_err = exc
+                    decision = classify_flow2api_error(status_code=exc.status_code, message=str(exc))
+                    can_retry = decision.retryable and attempt <= decision.max_retries and attempt < max_loops
+                    db.add(
+                        GenerationAttempt(
+                            job_id=job.id,
+                            attempt_number=attempt,
+                            model_used=model,
+                            prompt_sent=ENHANCE_IMAGE_PROMPT,
+                            reference_summary_json=ref_summary,
+                            http_status=exc.status_code,
+                            upstream_error_code=decision.error_code,
+                            error_message=decision.user_message,
+                            response_excerpt=exc.response_excerpt[:500],
+                            duration_ms=int(time.monotonic() * 1000) - started_ms,
+                            status="retried" if can_retry else "failed",
+                        )
+                    )
+                    db.commit()
+                    if not can_retry:
+                        _fail_job(db, job, scene, decision.error_code, decision.user_message, scene_fail_status="draft")
+                        return
+                    time.sleep(decision.backoff_seconds * attempt)
+
+        if not result_url:
+            msg = str(last_err) if last_err else "Image restore produced no URL"
+            _fail_job(db, job, scene, "NO_OUTPUT", msg, scene_fail_status="draft")
+            return
+
+        publish_job_event(
+            job.id,
+            "progress",
+            {"status": "running", "progress_percent": 92, "status_message": "Saving restored frame to storage"},
+        )
+        with TempWorkspaceManager(prefix="enh") as tmp_dir:
+            ext = "jpg" if ".jpg" in result_url.lower() or ".jpeg" in result_url.lower() else "png"
+            tmp_file = tmp_dir / f"scene_{scene.scene_index:02d}_enhanced.{ext}"
+            client.download_temporary_asset(result_url, tmp_file, timeout=120.0)
+            mime = "image/jpeg" if ext == "jpg" else "image/png"
+            media_asset = storage.save_file(
+                db,
+                owner_id=project.owner_id,
+                file_path=tmp_file,
+                original_filename=f"{project.id}_scene_{scene.scene_index:02d}_enhanced.{ext}",
+                mime_type=mime,
+                asset_kind="image",
+                project_id=project.id,
+                extra_metadata={
+                    "flow2api_source_url": result_url,
+                    "references": ref_summary,
+                    "image_enhancement": True,
+                    "derived_from_scene": scene.id,
+                },
+            )
+
+        role = "master_image" if (scene.is_master_scene or scene.scene_index == 1) else "continuity_image"
+        prev_versions = db.scalars(
+            select(SceneAsset).where(SceneAsset.scene_id == scene.id, SceneAsset.asset_role == role)
+        ).all()
+        next_ver = max((v.version for v in prev_versions), default=0) + 1
+        for prev in prev_versions:
+            prev.is_active = False
+        scene_asset = SceneAsset(
+            scene_id=scene.id,
+            media_asset_id=media_asset.id,
+            asset_role=role,
+            version=next_ver,
+            is_active=True,
+            generation_job_id=job.id,
+            continuity_metadata_json={"references_used": ref_summary, "enhancement": True},
+        )
+        db.add(scene_asset)
+        db.flush()
+
+        c_status, c_notes = evaluate_image_continuity(media_asset, project)
+        scene.continuity_status = c_status
+        scene.continuity_notes = c_notes
+        # The composition was already approved (or seeded from the previous clip); this job
+        # only cleaned it up, so keep the approval so the video job can run right after it.
+        if scene.approval_status != "approved":
+            scene.approval_status = "approved" if project.auto_approve_master else "awaiting_approval"
+        if scene.status not in ("video_ready", "video_generating", "approved"):
+            scene.status = "approved" if scene.approval_status == "approved" else "image_ready"
+
+        job.status = "completed"
+        job.progress_percent = 100
+        job.status_message = "Image restored and stored"
+        job.completed_at = datetime.now(timezone.utc)
+        job.result_json = {
+            "media_asset_id": media_asset.id,
+            "scene_asset_id": scene_asset.id,
+            "asset_url": storage.resolve_access_url(media_asset),
+            "width": media_asset.width,
+            "height": media_asset.height,
+        }
+        db.commit()
+        publish_job_event(
+            job.id,
+            "completed",
+            {"status": "completed", "progress_percent": 100, "status_message": job.status_message, "result": job.result_json},
+        )
+    except Exception as exc:
+        logger.exception("Unhandled error in run_scene_image_enhance_job %s", job_id)
+        try:
+            job = db.get(GenerationJob, job_id)
+            scene = db.get(Scene, job.scene_id) if job and job.scene_id else None
+            if job:
+                _fail_job(db, job, scene, "WORKER_EXCEPTION", str(exc), scene_fail_status="draft")
         except Exception:
             pass
     finally:
@@ -917,6 +1366,28 @@ def run_project_render_job(job_id: str) -> None:
             intro_path = _optional_asset_file(cfg.get("intro_asset_id"), "intro.mp4")
             outro_path = _optional_asset_file(cfg.get("outro_asset_id"), "outro.mp4")
 
+            # Color lock reference: the project's master image (or first scene image)
+            # anchors the warm/neutral target tone all clips are matched against.
+            color_ref_path: Optional[Path] = None
+            color_match = bool(cfg.get("color_match", True))
+            if color_match:
+                ref_media: Optional[MediaAsset] = None
+                first_scene = scenes[0] if scenes else None
+                if first_scene is not None:
+                    img_rel = get_active_scene_image_asset(db, first_scene.id)
+                    if img_rel:
+                        ref_media = db.get(MediaAsset, img_rel.media_asset_id)
+                if ref_media is None and project.default_background_id:
+                    bg = db.get(Background, project.default_background_id)
+                    if bg and bg.media_asset_id:
+                        ref_media = db.get(MediaAsset, bg.media_asset_id)
+                if ref_media is not None:
+                    try:
+                        color_ref_path = storage.copy_asset_to_path(ref_media, tmp_dir / "color_ref.img")
+                    except Exception as exc:  # pragma: no cover - optional reference
+                        logger.warning("Could not load color reference %s: %s", ref_media.id, exc)
+                        color_ref_path = None
+
             out_mp4 = tmp_dir / f"final_render_v{render.version}.mp4"
             out_srt = tmp_dir / f"captions_v{render.version}.srt"
             out_thumb = tmp_dir / f"thumb_v{render.version}.jpg"
@@ -947,6 +1418,11 @@ def run_project_render_job(job_id: str) -> None:
                 intro_path=intro_path,
                 outro_path=outro_path,
                 apply_color_grade=bool(cfg.get("color_grade", True)),
+                color_match=color_match,
+                color_reference_path=color_ref_path,
+                color_target_tone=str(cfg.get("color_target_tone", "neutral")),
+                color_strength=float(cfg.get("color_strength", COLOR_STRENGTH)),
+                color_extra_gain=float(cfg.get("color_extra_gain", COLOR_EXTRA_GAIN)),
             )
 
             publish_job_event(

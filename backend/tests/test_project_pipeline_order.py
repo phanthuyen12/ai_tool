@@ -41,6 +41,7 @@ def _install_fakes(monkeypatch, scene_indexes, calls):
                 aspect_ratio="9:16",
                 image_model="img-model",
                 video_model="vid-model",
+                image_enhance_enabled=True,
             )
             self.script = _Obj(id="script-1", project_id="proj-1")
             self._added = []
@@ -88,6 +89,13 @@ def _install_fakes(monkeypatch, scene_indexes, calls):
 
     monkeypatch.setattr(pipeline, "SessionLocal", _StaticSession)
     monkeypatch.setattr(pipeline, "_set_parent_progress", lambda *a, **k: True)
+    monkeypatch.setattr(
+        pipeline,
+        "get_effective_runtime_config",
+        lambda db, owner_id=None: _Obj(
+            flow2api_image_fallback_models=[], flow2api_cached_models=[]
+        ),
+    )
     # Assets only exist after their generating child job has run (tracked in `state`).
     monkeypatch.setattr(
         pipeline,
@@ -109,11 +117,22 @@ def _install_fakes(monkeypatch, scene_indexes, calls):
     def _run_child(job_id, actor, parent_job_id=None):
         # Job ids look like "job-scene_image-scene-3" or "job-project_render-render-1".
         job_type = next(
-            (kind for kind in ("scene_image", "scene_video", "project_render") if job_id.startswith(f"job-{kind}-")),
+            (
+                kind
+                for kind in ("scene_image_enhance", "scene_image", "scene_video", "project_render")
+                if job_id.startswith(f"job-{kind}-")
+            ),
             "unknown",
         )
         calls.append(job_type)
-        if job_type == "scene_image":
+        if job_type == "scene_image_enhance":
+            sid = job_id[len("job-scene_image_enhance-"):]
+            # Restoring only re-renders the already existing opening frame.
+            idx = state["scene_index"][sid]
+            assert sid in state["images"] or f"scene-{idx - 1}" in state["frames"], (
+                f"{sid} restored before its opening frame existed"
+            )
+        elif job_type == "scene_image":
             sid = job_id[len("job-scene_image-"):]
             state["images"].add(sid)
         elif job_type == "scene_video":
@@ -138,9 +157,12 @@ def test_pipeline_runs_image_then_video_per_scene(monkeypatch):
 
     pipeline.run_project_auto_production.fn("parent-1")
 
-    # Scene-by-scene chain, not all images first.
+    # Scene-by-scene chain, not all images first. Enhance only runs for scenes that have
+    # their OWN image (scene 1 here); scenes 2+ are seeded from the previous clip's final
+    # frame, which must NOT be re-rendered as if it were a separate scene image.
     assert calls == [
         "scene_image",
+        "scene_image_enhance",
         "scene_video",
         "scene_video",
         "scene_video",
@@ -155,3 +177,26 @@ def test_pipeline_only_generates_scene_one_image(monkeypatch):
     pipeline.run_project_auto_production.fn("parent-1")
 
     assert calls.count("scene_image") == 1
+
+
+def test_pipeline_skips_image_restore_when_disabled(monkeypatch):
+    calls = []
+    state = _install_fakes(monkeypatch, [1], calls)
+    # Toggle the flag on the shared fake project.
+    original_session = pipeline.SessionLocal
+
+    class _NoEnhanceSession:
+        def __enter__(self):
+            db = original_session().__enter__()
+            db.project.image_enhance_enabled = False
+            return db
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(pipeline, "SessionLocal", _NoEnhanceSession)
+
+    pipeline.run_project_auto_production.fn("parent-1")
+
+    assert "scene_image_enhance" not in calls
+    assert calls == ["scene_image", "scene_video", "project_render"]

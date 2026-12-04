@@ -273,6 +273,105 @@ def test_deep_work_mode_is_silent_and_keeps_action_focused():
     assert "This dialogue must not be used" not in compiled
 
 
+def test_video_prompt_locks_identity_when_opening_from_previous_clip():
+    project = _sample_project()
+    project.voice_mode = "silent"
+    char, rule, bg = _sample_char_and_bg()
+    scene = Scene(
+        id="s-return",
+        project_id=project.id,
+        script_id="sc1",
+        scene_index=4,
+        title="Return and type",
+        planned_duration_sec=8.0,
+        character_action="She walks back, sits down, and types steadily.",
+    )
+    layers, compiled = build_video_prompt_layers(
+        scene=scene,
+        project=project,
+        character=char,
+        char_rule=rule,
+        background=bg,
+        has_previous_clip=True,
+    )
+    assert "LOCKED CHARACTER" in layers["character_rules"]
+    assert "Opening-frame identity" in layers["continuity_instructions"]
+    assert "character reference image is the ONLY source" in layers["continuity_instructions"]
+    assert "no face swap" in layers["negative_constraints"]
+    assert "LOCKED CHARACTER" in compiled
+
+    # Scenes that start from their own image do not get the previous-frame assumptions.
+    _, plain = build_video_prompt_layers(
+        scene=scene, project=project, character=char, char_rule=rule, background=bg
+    )
+    assert "Opening-frame identity" not in plain
+
+
+def test_video_prompt_casts_character_from_reference_when_opening_frame_is_empty():
+    project = _sample_project()
+    project.voice_mode = "silent"
+    char, rule, bg = _sample_char_and_bg()
+    scene = Scene(
+        id="s-empty-open",
+        project_id=project.id,
+        script_id="sc1",
+        scene_index=5,
+        title="Walks back into the empty room",
+        planned_duration_sec=8.0,
+        character_action="She enters the empty room from the right and sits down.",
+    )
+    layers, compiled = build_video_prompt_layers(
+        scene=scene,
+        project=project,
+        character=char,
+        char_rule=rule,
+        background=bg,
+        has_previous_clip=True,
+    )
+    assert "Empty-opening cast lock" in layers["continuity_instructions"]
+    assert "no person" in layers["continuity_instructions"]
+    assert "not a new person" in layers["continuity_instructions"]
+    assert "Empty-opening cast lock" in compiled
+
+    # Plain conversational action does not get the empty-opening cast lock.
+    scene.character_action = "She sits calmly and explains the chart."
+    plain_layers, _ = build_video_prompt_layers(
+        scene=scene,
+        project=project,
+        character=char,
+        char_rule=rule,
+        background=bg,
+        has_previous_clip=True,
+    )
+    assert "Empty-opening cast lock" not in plain_layers["continuity_instructions"]
+
+
+def test_continuity_image_prompt_keeps_character_from_reference_not_master():
+    project = _sample_project()
+    char, rule, bg = _sample_char_and_bg()
+    scene = Scene(
+        id="s2",
+        project_id=project.id,
+        script_id="sc1",
+        scene_index=2,
+        title="Leaving desk",
+        planned_duration_sec=8.0,
+        character_action="She stands up and leaves the frame.",
+    )
+    layers, compiled = build_image_prompt_layers(
+        scene=scene,
+        project=project,
+        character=char,
+        char_rule=rule,
+        background=bg,
+        is_master_scene=False,
+        has_prev_scene=True,
+    )
+    assert "LOCKED CHARACTER" in layers["character_rules"]
+    assert "character reference image as the only source for the person's identity" in compiled
+    assert "Never copy the face or clothing of the person in the master frame" in compiled
+
+
 def test_audio_filter_retry_preserves_requested_dialogue():
     original = (
         "Animate reference image.\n\n"

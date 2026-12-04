@@ -1,6 +1,7 @@
 import logging
 import uuid
 from datetime import datetime, timezone
+from typing import Optional
 
 import dramatiq
 from sqlalchemy import select
@@ -8,9 +9,16 @@ from sqlalchemy import select
 from app.core.database import SessionLocal
 from app.core.events import publish_job_event
 from app.models.entities import GenerationJob, MediaAsset, Project, Render, Scene, Script
+from app.services.flow2api.model_fallback import plan_model_candidates
 from app.services.generation.continuity import approve_scene_image, get_active_scene_image_asset, get_active_scene_video_asset
+from app.services.provider_config import get_effective_runtime_config
 from app.services.video_editor.composer import aspect_ratio_matches
-from app.workers.tasks import run_project_render_job, run_scene_image_job, run_scene_video_job
+from app.workers.tasks import (
+    run_project_render_job,
+    run_scene_image_enhance_job,
+    run_scene_image_job,
+    run_scene_video_job,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +132,10 @@ def run_project_auto_production(parent_job_id: str) -> None:
         # previous clip's actual final frame. Rendering every image up front would anchor
         # scene N on a still the previous video never ends on (visible jump cut).
         total_steps = max(1, len(scene_ids))
+        with SessionLocal() as db:
+            runtime = get_effective_runtime_config(db, owner_id=project.owner_id)
+        runtime_image_fallbacks = runtime.flow2api_image_fallback_models
+        runtime_image_models = runtime.flow2api_cached_models
         for idx, scene_id in enumerate(scene_ids):
             base_progress = int(idx / total_steps * 86)
 
@@ -146,30 +158,98 @@ def run_project_auto_production(parent_job_id: str) -> None:
                     )
                 )
             if needs_image:
-                child_id = _new_child_job(project, scene, "scene_image", project.image_model)
-                try:
-                    _run_child(child_id, run_scene_image_job, parent_job_id)
-                except RuntimeError as exc:
-                    if str(exc) != _CANCELLED and scene.status == "failed":
-                        # The scene is left "failed" by its own job; put back a retryable
-                        # state so "Sinh ảnh" works again without regenerating earlier scenes.
+                image_candidates = [project.image_model, *plan_model_candidates(
+                    kind="image",
+                    primary_model=project.image_model,
+                    aspect_ratio=project.aspect_ratio,
+                    configured_fallbacks=runtime_image_fallbacks,
+                    live_models=runtime_image_models,
+                    limit=3,
+                )]
+                last_image_error: Optional[str] = None
+                for image_model in image_candidates:
+                    with SessionLocal() as db:
+                        scene = db.get(Scene, scene_id)
+                        proj = db.get(Project, scene.project_id)
+                        if proj.image_model != image_model:
+                            # Switch to a model that produces the correct aspect ratio.
+                            proj.image_model = image_model
+                            db.commit()
+                    child_id = _new_child_job(project, scene, "scene_image", image_model)
+                    try:
+                        _run_child(child_id, run_scene_image_job, parent_job_id)
+                    except RuntimeError as exc:
+                        if str(exc) == _CANCELLED:
+                            raise
+                        last_image_error = str(exc)
                         with SessionLocal() as db:
                             scene = db.get(Scene, scene_id)
                             if scene and scene.status == "failed":
+                                # The child job leaves the scene "failed"; restore a retryable
+                                # state so the next model attempt (or "Sinh ảnh") can run.
                                 scene.status = "draft"
                                 db.commit()
-                    raise
-                with SessionLocal() as db:
-                    scene = db.get(Scene, scene_id)
-                    project = db.get(Project, scene.project_id)
-                    image_asset = get_active_scene_image_asset(db, scene.id)
-                    media = db.get(MediaAsset, image_asset.media_asset_id) if image_asset else None
-                    if not image_asset:
-                        raise RuntimeError(f"Scene {scene.scene_index} has no image after image generation.")
-                    if project.aspect_ratio != "1:1" and not aspect_ratio_matches(media.width if media else None, media.height if media else None, project.aspect_ratio):
-                        raise RuntimeError(f"Scene {scene.scene_index} image aspect does not match project ratio {project.aspect_ratio}; selected image model={project.image_model}.")
+                        continue
+                    with SessionLocal() as db:
+                        scene = db.get(Scene, scene_id)
+                        project = db.get(Project, scene.project_id)
+                        image_asset = get_active_scene_image_asset(db, scene.id)
+                        media = db.get(MediaAsset, image_asset.media_asset_id) if image_asset else None
+                        if not image_asset:
+                            last_image_error = f"Scene {scene.scene_index} has no image after image generation."
+                            continue
+                        if project.aspect_ratio != "1:1" and not aspect_ratio_matches(
+                            media.width if media else None, media.height if media else None, project.aspect_ratio
+                        ):
+                            last_image_error = (
+                                f"Scene {scene.scene_index} image aspect does not match project ratio "
+                                f"{project.aspect_ratio}; selected image model={project.image_model}."
+                            )
+                            continue
+                        approve_scene_image(db, scene)
+                        db.commit()
+                    last_image_error = None
+                    break
+                if last_image_error:
+                    raise RuntimeError(last_image_error)
+
+            # Automatic production owns the whole chain, so an existing reference image
+            # (e.g. a continuity image generated earlier, or one left awaiting manual
+            # approval) must not block the video step with SCENE_NOT_APPROVED. Approve it
+            # here instead of failing the pipeline.
+            with SessionLocal() as db:
+                scene = db.get(Scene, scene_id)
+                image_asset = get_active_scene_image_asset(db, scene.id) if scene else None
+                if scene and image_asset and scene.approval_status != "approved":
                     approve_scene_image(db, scene)
                     db.commit()
+
+            with SessionLocal() as db:
+                scene = db.get(Scene, scene_id)
+                project = db.get(Project, scene.project_id)
+                has_own_image = get_active_scene_image_asset(db, scene.id) is not None
+            if not _set_parent_progress(parent_job_id, 5 + base_progress + int(0.2 * 86 / total_steps), f"Scene {idx + 1}/{len(scene_ids)}: restoring opening frame"):
+                return
+            if project.image_enhance_enabled and has_own_image:
+                # The opening still is usually the previous clip's last frame, cropped and
+                # darkened by re-encoding. Re-render it at full quality (same composition)
+                # before the video model animates it. Non-fatal: keep the original on failure.
+                enhance_job_id = _new_child_job(project, scene, "scene_image_enhance", project.image_model)
+                try:
+                    _run_child(enhance_job_id, run_scene_image_enhance_job, parent_job_id)
+                except RuntimeError as exc:
+                    if str(exc) == _CANCELLED:
+                        raise
+                    logger.warning(
+                        "Image restore failed for scene %s (%s); using the original frame",
+                        scene_id,
+                        exc,
+                    )
+                    with SessionLocal() as db:
+                        scene = db.get(Scene, scene_id)
+                        if scene and scene.status == "failed":
+                            scene.status = "draft"
+                            db.commit()
 
             if not _set_parent_progress(parent_job_id, 5 + base_progress + int(0.5 * 86 / total_steps), f"Scene {idx + 1}/{len(scene_ids)}: generating video"):
                 return
