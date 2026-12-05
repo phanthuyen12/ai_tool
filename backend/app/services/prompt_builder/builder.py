@@ -330,7 +330,10 @@ VIDEO_PROP_CONTINUITY = (
     "body or lid blocks an item, it remains physically present and is revealed in the same state once uncovered. "
     "Only change an object's position or state through the scripted action. Show the full physical path when "
     "an object is carried in, placed, opened, or taken away. Preserve its resulting state through the final "
-    "frame; do not reset to the master image. No flickering, disappearing, duplication, or unmentioned props."
+    "frame; do not reset to the master image. Maintain one persistent instance of each object: when an existing "
+    "object moves, it leaves its original location and does not leave a copy behind. If the action refers to an "
+    "object already present, reuse that exact instance rather than generating a second one. No flickering, "
+    "disappearing, duplication, or unmentioned props."
 )
 
 
