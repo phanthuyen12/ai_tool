@@ -1718,6 +1718,9 @@ def run_project_render_job(job_id: str) -> None:
                 output_thumb_path=out_thumb,
                 aspect_ratio=project.aspect_ratio,
                 export_quality=project.export_quality,
+                preserve_framing=bool((project.timeline_config_json or {}).get("conversation_mode")) or any(
+                    tag in (project.global_rules or "") for tag in ("[KOC_REVIEW]", "[CEO_EXPLAINER]", "[MULTI_CHAR_DIALOGUE]", "[DEEP_WORK_MODE]")
+                ),
                 voice_muted=bool(cfg.get("voice_muted", False)),
                 voice_volume=float(cfg.get("voice_volume", 1.0)),
                 bgm_path=bgm_path,

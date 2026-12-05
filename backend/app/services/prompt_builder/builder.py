@@ -162,15 +162,27 @@ def is_empty_opening(character_action: Optional[str]) -> bool:
 
 def _resolve_conversation_participants(project: Project, dialogue_speakers: list[str]) -> list[str]:
     """Return 2-3 participant names when in multi-character conversation mode or multi-speaker dialogue."""
-    if 2 <= len(dialogue_speakers) <= 3:
-        return dialogue_speakers
     cfg = project.timeline_config_json or {}
     cfg_names = [str(n).strip() for n in (cfg.get("conversation_character_names") or []) if str(n).strip()]
     if 2 <= len(cfg_names) <= 3:
         return cfg_names
+    if 2 <= len(dialogue_speakers) <= 3:
+        return dialogue_speakers
     if "[MULTI_CHAR_DIALOGUE]" in (project.global_rules or "") or cfg.get("conversation_mode"):
         return cfg_names[:3] if len(cfg_names) >= 2 else ["Speaker 1", "Speaker 2"]
     return []
+
+
+def _studio_camera(project: Project, participants: list[str]) -> str:
+    rules = project.global_rules or ""
+    if not participants and not any(tag in rules for tag in ("[KOC_REVIEW]", "[CEO_EXPLAINER]", "[DEEP_WORK_MODE]")):
+        return ""
+    seating = f"Keep left-to-right seating in this order: {', '.join(participants)}. " if participants else ""
+    return (
+        "Fixed eye-level medium-wide tripod shot. Keep all subjects and relevant props in frame with safe margins. "
+        "Match the approved master camera axis, lens, camera height and subject scale. "
+        "No cuts, pans, zoom, reframing or angle changes. " + seating
+    )
 
 
 def build_image_prompt_layers(
@@ -230,6 +242,12 @@ def build_image_prompt_layers(
             f"redesign the set, but do follow this scene's described action within that same room.{prev_clause}"
         )
 
+    if "[DEEP_WORK_MODE]" in (project.global_rules or ""):
+        continuity += (
+            " Keep the same worker, wardrobe, workstation, furniture, lighting, and camera composition. "
+            "Change the worker's pose, position within the set, and the state of handled props as required by the action."
+        )
+
     neg_parts = [
         "No extra people",
         "no style shift",
@@ -280,7 +298,7 @@ def build_image_prompt_layers(
             "image of this scene's action staged inside the chosen environment."
         ),
         "dialogue": "",  # Image prompt carries visual mood; spoken words live in Video Prompt B
-        "camera_instructions": f"{scene.camera_motion or 'Medium shot, eye-level camera'}, {aspect_text}, {style_text} photography.",
+        "camera_instructions": f"{_studio_camera(project, participants) or scene.camera_motion or 'Medium shot, eye-level camera'} {aspect_text}, {style_text} photography.",
         "negative_constraints": "Negative constraints: " + ", ".join(neg_parts) + ".",
     }
     final_layers = merge_locked_layers(generated, existing_layers, locked_layers)
@@ -327,14 +345,19 @@ def build_video_prompt_layers(
         )
     elif project.voice_mode == "ai_generated" and clean_dialogue:
         if is_multi_person_dialogue:
+            voices = (project.timeline_config_json or {}).get("conversation_voice_styles") or {}
+            voice_cast = "; ".join(f"{name}: {voices[name]}" for name in participants if voices.get(name))
             dialogue_layer = (
                 f"Create a natural {len(participants)}-person seated conversation in {lang_label}. "
                 f"The {len(participants)} visible seated speakers are {participants_text}; keep each voice distinct "
                 "and assign each line only to the speaker named before its colon. Use natural turn-taking, eye contact "
                 "between speakers, accurate lip sync for the current speaker, and show the other seated listener(s) "
                 "reacting quietly with subtle nods or expressions. Do not invent, omit, reorder, or repeat any words. "
+                "Only the active speaker moves their lips; listeners keep their mouths at rest. "
+                "Preserve each assigned voice's accent, pitch, timbre and pace between clips; never swap voices. "
                 "Speak the lines exactly once in this continuous shot.\n"
-                f"Dialogue:\n{clean_dialogue}"
+                + (f"Fixed voice cast: {voice_cast}.\n" if voice_cast else "")
+                + f"Dialogue:\n{clean_dialogue}"
             )
         else:
             dialogue_layer = (
@@ -385,6 +408,8 @@ def build_video_prompt_layers(
         if static_cam
         else f"{scene.camera_motion or 'Subtle steady framing'}, continuous {scene.planned_duration_sec:.0f}s shot."
     )
+    if studio_camera := _studio_camera(project, participants):
+        cam_text = f"{studio_camera} One continuous {scene.planned_duration_sec:.0f}s shot."
     color_lock_clause = (
         " Color & tone lock: strictly match the exact color grading, white balance, color temperature, exposure, "
         "contrast, saturation, and skin tones of the supplied opening frame and approved master image from first "
@@ -435,6 +460,12 @@ def build_video_prompt_layers(
         "with clear changes in pose, hands, gaze, and facial expression; do not hold one static seated pose or replace "
         "the described sequence with generic working/typing. Keep the camera fixed if requested, while the subject remains active."
     )
+    if deep_work_mode:
+        action_performance_clause += (
+            " Start from the opening pose and prop state. If directed, the same person may stand, turn, "
+            "walk within the set, reach, or pick up and put down existing objects. Keep the camera locked even while "
+            "the person moves. Preserve face, hair, clothing, lighting, and all set elements not touched by the action."
+        )
 
     generated = {
         "global_rules": (

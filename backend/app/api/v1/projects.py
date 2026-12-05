@@ -129,20 +129,28 @@ def create_project(
     _validate_video_model(_model_for_aspect(payload.video_model.strip(), payload.aspect_ratio), payload.aspect_ratio)
     voice_description = (payload.voice_description or runtime.default_voice_description).strip()
     timeline_cfg: dict = {"voice_description": voice_description}
-    conv_ids = [cid.strip() for cid in (payload.conversation_character_ids or []) if cid and cid.strip()][:3]
+    conv_ids = [cid.strip() for cid in (payload.conversation_character_ids or []) if cid and cid.strip()]
     default_char_id = payload.default_character_id
-    if len(conv_ids) >= 2:
+    if conv_ids:
+        if not 2 <= len(conv_ids) <= 3 or len(set(conv_ids)) != len(conv_ids):
+            raise HTTPException(status_code=422, detail="Select 2–3 distinct conversation characters.")
         conv_names: list[str] = []
+        conv_voices: dict[str, str] = {}
         for cid in conv_ids:
             ch = db.get(Character, cid)
-            if ch and ch.owner_id == current_user.id:
-                conv_names.append(ch.name)
+            if not ch or ch.owner_id != current_user.id:
+                raise HTTPException(status_code=422, detail="Unknown conversation character.")
+            name = ch.name.strip()
+            if not name or any(c in name for c in ":\r\n") or name.casefold() in {n.casefold() for n in conv_names}:
+                raise HTTPException(status_code=422, detail="Conversation characters need unique names without colons or line breaks.")
+            conv_names.append(name)
+            if ch.voice_style and ch.voice_style.strip():
+                conv_voices[name] = ch.voice_style.strip()
         timeline_cfg["conversation_mode"] = True
         timeline_cfg["conversation_character_ids"] = conv_ids
-        if conv_names:
-            timeline_cfg["conversation_character_names"] = conv_names
-        if not default_char_id:
-            default_char_id = conv_ids[0]
+        timeline_cfg["conversation_character_names"] = conv_names
+        timeline_cfg["conversation_voice_styles"] = conv_voices
+        default_char_id = conv_ids[0]
     project = Project(
         owner_id=current_user.id,
         name=payload.name.strip(),

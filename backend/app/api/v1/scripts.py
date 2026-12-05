@@ -157,9 +157,9 @@ def generate_script(
     char_names: dict[Optional[str], str] = {c.id: c.name for c in chars}
     tcfg = project.timeline_config_json or {}
     conv_ids = [str(cid) for cid in (tcfg.get("conversation_character_ids") or []) if cid][:3]
-    conv_participants = [char_names[cid] for cid in conv_ids if cid in char_names]
+    conv_participants = [str(n).strip() for n in (tcfg.get("conversation_character_names") or []) if str(n).strip()][:3]
     if len(conv_participants) < 2:
-        conv_participants = [str(n).strip() for n in (tcfg.get("conversation_character_names") or []) if str(n).strip()][:3]
+        conv_participants = [char_names[cid] for cid in conv_ids if cid in char_names]
 
     draft = generate_script_draft(
         runtime_cfg=runtime,
@@ -173,6 +173,7 @@ def generate_script(
         voice_mode=project.voice_mode,
         script_mode=project.script_mode,
         conversation_participants=conv_participants if len(conv_participants) >= 2 else None,
+        production_rules=project.global_rules,
     )
 
     # Versioning & locked-scene preservation (Spec V.4)

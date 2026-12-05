@@ -17,7 +17,8 @@ export default function ProjectsPage() {
   const [topic, setTopic] = useState("");
   const [language, setLanguage] = useState("vi-VN");
   const [scriptMode, setScriptMode] = useState<"ai_presenter" | "literal">("ai_presenter");
-  const [videoStyleMode, setVideoStyleMode] = useState<"presenter" | "deep_work" | "multi_conversation">("presenter");
+  const [videoStyleMode, setVideoStyleMode] = useState<"presenter" | "deep_work" | "multi_conversation" | "koc_review" | "ceo_explainer">("koc_review");
+  const professional = videoStyleMode === "koc_review" || videoStyleMode === "ceo_explainer" || videoStyleMode === "multi_conversation";
   const [conversationCharIds, setConversationCharIds] = useState<string[]>([]);
   const [voiceMode, setVoiceMode] = useState<"ai_generated" | "external_tts" | "silent">("ai_generated");
   const [voiceDescription, setVoiceDescription] = useState("Giọng tiếng Việt tự nhiên, rõ ràng, phát âm chuẩn; tốc độ vừa phải.");
@@ -92,9 +93,7 @@ export default function ProjectsPage() {
     const imageMatch = imageModels.find((model) => model.id.toLowerCase().includes(direction));
     // Veo R2V/I2V tiers are not reliably available on every Flow2API account (often
     // returns PUBLIC_ERROR_MODEL_ACCESS_DENIED); Omni is the broadly-available default.
-    const preferredVideoModel = next === "16:9"
-      ? videoModels.find((model) => model.id === "omni-1.2-flash-8s-landscape")
-      : videoModels.find((model) => model.id === "omni-1.2-flash-8s-portrait");
+    const preferredVideoModel = videoModels.find((model) => model.id === `omni-1.2-flash-8s-${direction}`);
     const videoMatch = preferredVideoModel || videoModels.find((model) => model.id.toLowerCase().includes(direction));
     if (imageMatch) setImageModel(imageMatch.id);
     if (videoMatch) setVideoModel(videoMatch.id);
@@ -122,7 +121,8 @@ export default function ProjectsPage() {
               ? "[DEEP_WORK_MODE] Maintain consistent character identity and the exact reference set; silent focused-work performance, no narration, dialogue, captions, or music."
               : videoStyleMode === "multi_conversation"
                 ? "[MULTI_CHAR_DIALOGUE] Maintain consistent identities for all seated speakers, exact color grading, white balance, exposure, lighting, and smooth natural gestures across all scenes. Static camera on conversation. No background music unless requested."
-                : undefined,
+                : videoStyleMode === "koc_review" ? "[KOC_REVIEW]"
+                  : videoStyleMode === "ceo_explainer" ? "[CEO_EXPLAINER]" : undefined,
           script_mode: scriptMode,
           voice_description: voiceDescription,
           goal_description: goalDescription.trim(),
@@ -219,12 +219,16 @@ export default function ProjectsPage() {
           <div>
             <label className="mb-1 block text-xs text-slate-500">Dạng video</label>
             <select value={videoStyleMode} onChange={(e) => setVideoStyleMode(e.target.value as typeof videoStyleMode)} className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900">
-              <option value="presenter">Thuyết trình / diễn xuất theo kịch bản</option>
+               <option value="koc_review">KOC Review · Trải nghiệm & demo sản phẩm</option>
+               <option value="ceo_explainer">CEO Explainer · Giới thiệu & giải thích</option>
+               <option value="presenter">Thuyết trình / diễn xuất theo kịch bản</option>
               <option value="deep_work">Deep work — im lặng tập trung làm việc</option>
               <option value="multi_conversation">2–3 nhân vật ngồi nói chuyện (Đối thoại / Podcast)</option>
             </select>
             {videoStyleMode === "deep_work" && <p className="mt-1 text-xs text-slate-500">Nhân vật làm việc yên lặng, thỉnh thoảng đổi nét mặt nhẹ rồi tập trung lại; không thoại, không thêm đạo cụ.</p>}
-            {videoStyleMode === "multi_conversation" && (
+             {professional && <p className="text-xs text-slate-500">Khung hình rộng cố định, giữ bố cục theo ảnh Master. Dùng 16:9 nếu cần nhiều không gian cho khách mời hoặc sản phẩm.</p>}
+             {videoStyleMode === "deep_work" && <p className="text-xs text-slate-500">Nhân vật có thể đứng dậy, di chuyển hoặc dùng đạo cụ trong cùng bối cảnh. Góc máy cố định theo ảnh Master.</p>}
+             {videoStyleMode === "multi_conversation" && (
               <div className="mt-2 rounded-xl border border-green-200 bg-green-50/50 p-3 space-y-2">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-medium text-slate-700">Chọn 2–3 nhân vật ngồi trò chuyện</span>
@@ -480,7 +484,7 @@ export default function ProjectsPage() {
 
           <button
             type="submit"
-            disabled={createMutation.isPending || videoModelMismatch}
+             disabled={createMutation.isPending || videoModelMismatch || (videoStyleMode === "multi_conversation" && conversationCharIds.length < 2)}
             title={videoModelMismatch ? `Chọn video model cho tỷ lệ ${aspect}` : undefined}
             className="w-full rounded-xl bg-green-600 hover:bg-green-700 disabled:opacity-50 py-2.5 text-xs font-semibold text-white shadow-sm shadow-green-600/20 transition"
           >

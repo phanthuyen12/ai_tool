@@ -659,6 +659,7 @@ def normalize_clip_segment(
     voice_volume: float = 1.0,
     color_filter: Optional[str] = None,
     master: bool = False,
+    preserve_framing: bool = False,
 ) -> float:
     """Normalize a single scene clip to uniform H.264 30fps + AAC 44100Hz stereo.
 
@@ -685,7 +686,7 @@ def normalize_clip_segment(
     # close to the canvas ratio (the normal case, clips are generated in-project),
     # cover-crop the tiny mismatch. When the ratios differ a lot (an imported clip
     # of another aspect), fall back to "decrease" + pad so nothing important is cut.
-    near_ratio = src_ar is not None and abs(math.log(src_ar / dst_ar)) <= 0.10
+    near_ratio = not preserve_framing and src_ar is not None and abs(math.log(src_ar / dst_ar)) <= 0.10
     has_source = bool(src_w and src_h and src_ar)
     upscale_target = max(width / src_ar, height) if has_source else 1.0
     is_upscaled = bool(has_source and upscale_target > src_h)
@@ -979,6 +980,7 @@ def compose_timeline_video(
     output_thumb_path: Path,
     aspect_ratio: str = "9:16",
     export_quality: str = "1080p",
+    preserve_framing: bool = False,
     voice_muted: bool = False,
     voice_volume: float = 1.0,
     bgm_path: Optional[Path] = None,
@@ -1024,6 +1026,7 @@ def compose_timeline_video(
         try:
             normalize_clip_segment(
                 clip=seg.clip, output_path=draft, width=width, height=height,
+                preserve_framing=preserve_framing,
                 voice_muted=False, voice_volume=1.0,
                 color_filter=_color_filter(balance), master=True,
             )
@@ -1104,6 +1107,7 @@ def compose_timeline_video(
             clip=seg.clip,
             output_path=seg.path,
             width=width,
+            preserve_framing=preserve_framing,
             height=height,
             voice_muted=False if seg.is_bumper else voice_muted,
             voice_volume=voice_volume,
