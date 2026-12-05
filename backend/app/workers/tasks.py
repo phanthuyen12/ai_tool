@@ -43,7 +43,15 @@ from app.services.generation.continuity import (
     evaluate_image_continuity,
     get_active_scene_image_asset,
     get_active_scene_video_asset,
+    get_master_scene,
     get_previous_scene_last_frame,
+)
+from app.services.generation.lighting import (
+    apply_lighting_correction,
+    compute_correction,
+    match_still_to_master,
+    measure_clip_lighting,
+    measure_lighting,
 )
 from app.services.media_storage.base import TempWorkspaceManager, cleanup_stale_temp_dirs, get_disk_status
 from app.services.media_storage.manager import MediaStorageService
@@ -65,6 +73,26 @@ from app.workers.broker import redis_broker  # noqa: F401  Ensure broker configu
 
 logger = logging.getLogger(__name__)
 WORKER_NODE_ID = f"{socket.gethostname()}"
+
+
+def _master_reference_path(
+    db: Session, storage: MediaStorageService, project: Project, scene: Scene, tmp_dir: Path
+) -> Optional[Path]:
+    """Local copy of the approved Scene 1 Master image (lighting anchor for all scenes)."""
+    master_scene = get_master_scene(db, project.id, scene.script_id)
+    if not master_scene:
+        return None
+    master_asset_rel = get_active_scene_image_asset(db, master_scene.id)
+    if not master_asset_rel:
+        return None
+    media = db.get(MediaAsset, master_asset_rel.media_asset_id)
+    if not media:
+        return None
+    try:
+        return storage.copy_asset_to_path(media, tmp_dir / "master_lighting_ref.img")
+    except Exception as exc:  # pragma: no cover - optional anchor
+        logger.warning("Could not load Master lighting reference %s: %s", media.id, exc)
+        return None
 
 
 def claim_job_atomically(db: Session, job_id: str, worker_id: str = WORKER_NODE_ID) -> Optional[GenerationJob]:
@@ -301,11 +329,15 @@ def run_scene_image_job(job_id: str) -> None:
             # re-staging from the master/previous frame (source of mismatched renders).
             prompt_text = (
                 f"{prompt_text.rstrip()}\n\n"
-                "SCENE IMAGE LOCK: image 1 is this scene's current image and defines the exact composition. "
-                "Keep the same framing, camera angle, room layout, object positions, pose and lighting as image 1; "
-                "apply only the requested scene description / fixes. The other reference images are identity, "
-                "environment and color anchors only - do NOT copy the layout or pose from them, do NOT merge or "
-                "overlay images, and do NOT place the scene inside the reference portrait/background."
+                "SCENE IMAGE LOCK: image 1 is this scene's current image and defines the composition. "
+                "Keep the same framing, camera angle, room, furniture and object positions, and lighting as image 1, "
+                "and keep the same person and clothing. Apply the scene description above (subject, pose, expression, "
+                "action) and any requested fixes - the scene description wins over image 1 for the pose and action, "
+                "so do not freeze image 1's pose if the scene asks for a different one. The other reference images "
+                "(background, master, character portrait) are identity / environment / color anchors only - take the "
+                "room from the background/master reference and the person from the character reference, but do NOT "
+                "copy any reference's layout or pose, do NOT merge or overlay images, and do NOT place the scene "
+                "inside the reference portrait."
             )
         model = job.provider_model or project.image_model
         client = Flow2APIClient(
@@ -550,7 +582,13 @@ def build_video_reference_anchors(
     Priority: previous clip's final frame -> scene's approved image -> master -> character.
     The character portrait is never placed ahead of the opening frame (which previously made
     clips animate the portrait instead of continuing the story).
+
+    Scenes 2+ MUST open on the previous clip's exact last frame: when it is present the
+    scene's own still (including any "enhanced" continuity image) is deliberately left
+    out of the reference list, so the model animates the real cut point instead of a
+    re-rendered approximation of it. Master / background / character anchors are kept.
     """
+    has_previous_frame = previous_frame_media is not None
     base = (
         assemble_video_continuity_references(
             db, project=project, scene=scene, current_scene_image=active_img
@@ -559,17 +597,157 @@ def build_video_reference_anchors(
         else []
     )
     opening: list[tuple[MediaAsset, str]] = []
-    if previous_frame_media is not None:
+    if has_previous_frame:
         opening = [(previous_frame_media, "previous_scene_last_frame")]
     elif active_img is not None and scene_media is not None:
         opening = [(scene_media, "scene_image")]
     opening_id = opening[0][0].id if opening else None
-    rest = [item for item in base if item[0].id != opening_id]
+    if has_previous_frame:
+        # Drop the scene's own still but keep every other anchor (master, background, char).
+        excluded = {opening_id}
+        if active_img is not None:
+            excluded.add(active_img.media_asset_id)
+        rest = [item for item in base if item[0].id not in excluded]
+    else:
+        rest = [item for item in base if item[0].id != opening_id]
+    # Even when the scene has no own still (common for scenes 2+), the Master must stay in
+    # the reference set: it is the approved lighting / colour anchor for the whole chain.
+    if active_img is None:
+        present = {m.id for m, _ in opening + rest}
+        master_scene = get_master_scene(db, project.id, scene.script_id)
+        if master_scene and master_scene.id != scene.id:
+            master_rel = get_active_scene_image_asset(db, master_scene.id)
+            if master_rel and master_rel.media_asset_id not in present:
+                master_media = db.get(MediaAsset, master_rel.media_asset_id)
+                if master_media is not None:
+                    rest = rest + [(master_media, "approved_master_identity_reference")]
     anchors = opening + rest
     anchors = ensure_character_identity_reference(
         db, project=project, scene=scene, references=anchors
     )
     return anchors[:4]
+
+
+def _sample_clip_frames(video_path: Path, out_dir: Path, count: int = 12) -> list[Path]:
+    """Extract ``count`` evenly spaced frames (time-ordered) for lighting analysis."""
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nk=1:nw=1", str(video_path)],
+        capture_output=True, text=True, timeout=30,
+    )
+    try:
+        duration = float(probe.stdout.strip() or 0.0)
+    except ValueError:
+        duration = 0.0
+    frames: list[Path] = []
+    if duration <= 0:
+        return frames
+    for i in range(count):
+        t = max(0.0, duration - 0.1) * i / max(1, count - 1)
+        dest = out_dir / f"sample_{i:03d}.png"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.3f}", "-i", str(video_path), "-frames:v", "1", str(dest)],
+            capture_output=True, timeout=60,
+        )
+        if dest.exists():
+            frames.append(dest)
+    return frames
+
+
+def _correct_clip_exposure_drift(
+    video_path: Path,
+    corrected_path: Path,
+    master_path: Optional[Path],
+    work_dir: Path,
+) -> dict:
+    """Detect and undo model-induced exposure drift inside one clip.
+
+    Fixes the *second* source of the "later scenes get darker" bug: the video model
+    itself darkens/brightens across a clip. We sample the background anchor against the
+    approved Master; if the clip drifts we re-encode it with a smooth, segment-wise
+    exposure ramp (the first segment keeps the clip's own level so the cut from the
+    previous clip is preserved). Returns a metadata dict for logs/storage; writes
+    nothing if the clip is steady.
+    """
+    meta: dict = {"clip_exposure_checked": True}
+    if master_path is None:
+        meta["clip_exposure"] = "skipped: no master reference"
+        return meta
+    master_stats = measure_lighting(master_path)
+    if master_stats is None or not master_stats.trusted:
+        meta["clip_exposure"] = "skipped: master anchor not trusted"
+        return meta
+    frames = _sample_clip_frames(video_path, work_dir, count=12)
+    drift = measure_clip_lighting(frames, master_stats.luma)
+    meta["clip_exposure_master_luma"] = round(master_stats.luma, 4)
+    if drift.start_luma is not None:
+        meta["clip_exposure_start_luma"] = round(drift.start_luma, 4)
+    if drift.end_luma is not None:
+        meta["clip_exposure_end_luma"] = round(drift.end_luma, 4)
+    meta["clip_exposure_reason"] = drift.reason
+    if not drift.trusted or not drift.drifting or not drift.gains:
+        meta["clip_exposure"] = "steady"
+        return meta
+
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nk=1:nw=1", str(video_path)],
+        capture_output=True, text=True, timeout=30,
+    )
+    try:
+        duration = float(probe.stdout.strip() or 0.0)
+    except ValueError:
+        duration = 0.0
+    if duration <= 0:
+        meta["clip_exposure"] = "skipped: unknown duration"
+        return meta
+
+    gains = drift.gains
+    n = len(gains)
+    seg_dir = work_dir / "exposure_segments"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    seg_paths: list[Path] = []
+    seg_durs: list[float] = []
+    # One contiguous segment per two gain samples (gains are already smoothed).
+    seg_count = max(1, (n - 1) // 2)
+    for s in range(seg_count):
+        i0 = s * (n - 1) // seg_count
+        i1 = (s + 1) * (n - 1) // seg_count
+        seg_gain = gains[(i0 + i1) // 2]
+        start = duration * i0 / (n - 1)
+        end = duration if s == seg_count - 1 else duration * i1 / (n - 1)
+        seg_dur = max(0.05, end - start)
+        seg_path = seg_dir / f"seg_{s:02d}.mp4"
+        # eq=gamma: output ~ input^(1/gamma), so gamma>1 brightens. We ease the pull
+        # towards the master (0.85) so a slightly nonlinear response does not overshoot.
+        gamma = max(0.3, min(3.0, 1.0 + (max(seg_gain, 1e-3) - 1.0) * 0.85))
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+                "-ss", f"{start:.3f}", "-t", f"{seg_dur:.3f}", "-i", str(video_path),
+                "-vf", f"eq=gamma={gamma:.4f},format=yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                str(seg_path),
+            ],
+            capture_output=True, timeout=900, check=True,
+        )
+        seg_paths.append(seg_path)
+        seg_durs.append(seg_dur)
+
+    concat_file = seg_dir / "concat.txt"
+    concat_file.write_text("\n".join(f"file '{p.name}'" for p in seg_paths), encoding="utf-8")
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+            "-f", "concat", "-safe", "0", "-i", concat_file.name,
+            "-c:v", "copy", "-c:a", "copy", "-movflags", "+faststart",
+            str(corrected_path),
+        ],
+        cwd=str(seg_dir), capture_output=True, timeout=900, check=True,
+    )
+    meta["clip_exposure"] = "corrected"
+    meta["clip_exposure_first_gain"] = round(gains[0], 4)
+    meta["clip_exposure_last_gain"] = round(gains[-1], 4)
+    return meta
 
 
 @dramatiq.actor(max_retries=0, time_limit=1_200_000)
@@ -599,19 +777,31 @@ def run_scene_video_job(job_id: str) -> None:
                 scene_fail_status="draft",
             )
             return
-        if not active_img and scene.approval_status != "approved":
-            # Seeded from the previous clip: the opening frame is already final.
-            scene.approval_status = "approved"
-        if active_img and scene.approval_status != "approved" and not project.auto_approve_master:
+        # Scenes 2+ open on the previous clip's final frame, so they are auto-approved
+        # without a manual step. Only Scene 1 (Master) requires an explicit approval.
+        is_master = scene.is_master_scene or scene.scene_index == 1
+        needs_master_approval = (
+            is_master
+            and active_img
+            and scene.approval_status != "approved"
+            and not project.auto_approve_master
+        )
+        if needs_master_approval:
             _fail_job(
                 db,
                 job,
                 scene,
                 "SCENE_NOT_APPROVED",
-                "Approve the scene image before generating its video clip.",
+                "Approve the Master Image before generating the first scene's video.",
                 scene_fail_status="image_ready",
             )
             return
+        if not is_master:
+            # The previous clip's last frame is the authoritative opening image, so any
+            # still of this scene is optional; mark it approved to unblock generation.
+            scene.approval_status = "approved"
+        elif not active_img and scene.approval_status != "approved":
+            scene.approval_status = "approved"
 
         scene.status = "video_generating"
         project.status = "video_generating"
@@ -650,10 +840,9 @@ def run_scene_video_job(job_id: str) -> None:
         base_prompt = _resolve_scene_prompt_text(db, project, scene, "video")
         if previous_frame_media:
             # image 1 = the previous clip's last frame (cut from its video) so this clip
-            # continues seamlessly. The scene's own approved image (image 2, when present)
-            # gives this scene's exact composition/pose; master + character follow as
-            # identity / environment / color anchors.
-            scene_image_index = "image 2" if active_img else None
+            # continues seamlessly. The scene's own still is intentionally NOT sent here:
+            # the opening frame IS the reference and must stay pixel-consistent with it.
+            # Master + character follow as identity / environment / color anchors.
             character_ref_clause = (
                 "The supplied character reference image is the ONLY source for who the character is. "
                 "Whenever the character is visible - including walking into frame or reappearing after being "
@@ -663,10 +852,7 @@ def run_scene_video_job(job_id: str) -> None:
                 else ""
             )
             scene_clause = (
-                f"{scene_image_index} is this scene's approved image: use it for this scene's exact action, pose, "
-                "subject placement and framing after the opening moment, and keep it consistent with image 1. "
-                if active_img
-                else ""
+                "Continue the action of this scene naturally from image 1's exact pose, position and framing. "
             )
             empty_opening_clause = (
                 " EMPTY OPENING FRAME: image 1 shows no person, which is expected. Do not cast anyone from the "
@@ -914,33 +1100,90 @@ def run_scene_video_job(job_id: str) -> None:
             "progress",
             {"status": "running", "progress_percent": 92, "status_message": "Downloading MP4 & probing duration"},
         )
+        lighting_meta: dict = {}
         with TempWorkspaceManager(prefix="vid") as tmp_dir:
             tmp_file = tmp_dir / f"scene_{scene.scene_index:02d}.mp4"
             client.download_temporary_asset(video_url, tmp_file, timeout=300.0)
-            last_frame_file = tmp_dir / f"scene_{scene.scene_index:02d}_last_frame.jpg"
+
+            # Undo in-clip exposure drift against the approved Master BEFORE extracting
+            # the continuity frame, so preview, final render and the next clip's opening
+            # frame all use the SAME corrected clip. The raw clip is kept for comparison.
+            final_clip_path = tmp_file
+            master_path = _master_reference_path(db, storage, project, scene, tmp_dir)
+            if master_path is not None:
+                corrected_clip = tmp_dir / f"scene_{scene.scene_index:02d}_corrected.mp4"
+                try:
+                    lighting_meta = _correct_clip_exposure_drift(
+                        tmp_file, corrected_clip, master_path, tmp_dir
+                    )
+                    if lighting_meta.get("clip_exposure") == "corrected" and corrected_clip.exists():
+                        final_clip_path = corrected_clip
+                except Exception as exc:  # never fail a render on lighting correction
+                    logger.warning("Clip exposure correction skipped for scene %s: %s", scene.scene_index, exc)
+                    lighting_meta = {"clip_exposure": f"skipped: {exc}"}
+            logger.info(
+                "Scene %s lighting: %s", scene.scene_index, lighting_meta
+            )
+
+            # Extract the ending frame from the SAME (corrected) clip used for render/as the
+            # next scene's opening frame, as a full-resolution PNG.
+            last_frame_file = tmp_dir / f"scene_{scene.scene_index:02d}_last_frame.png"
             subprocess.run(
-                ["ffmpeg", "-y", "-sseof", "-0.1", "-i", str(tmp_file), "-frames:v", "1", "-q:v", "2", str(last_frame_file)],
+                ["ffmpeg", "-y", "-sseof", "-0.1", "-i", str(final_clip_path), "-frames:v", "1", str(last_frame_file)],
                 check=True, capture_output=True, timeout=60,
             )
+            # Log the actual continuity-frame lighting relative to Master for traceability.
+            if master_path is not None:
+                mstats = measure_lighting(master_path)
+                fstats = measure_lighting(last_frame_file)
+                if mstats is not None and fstats is not None:
+                    lighting_meta["continuity_frame_luma"] = round(fstats.luma, 4)
+                    lighting_meta["continuity_frame_vs_master"] = round(fstats.luma - mstats.luma, 4)
             media_asset = storage.save_file(
                 db,
                 owner_id=project.owner_id,
-                file_path=tmp_file,
+                file_path=final_clip_path,
                 original_filename=f"{project.id}_scene_{scene.scene_index:02d}.mp4",
                 mime_type="video/mp4",
                 asset_kind="video",
                 project_id=project.id,
-                extra_metadata={"flow2api_source_url": video_url, "flow_media_id": flow_media_id},
+                extra_metadata={
+                    "flow2api_source_url": video_url,
+                    "flow_media_id": flow_media_id,
+                    "source_clip_kept": final_clip_path is not tmp_file,
+                    "lighting": lighting_meta,
+                },
             )
+            # Keep the raw model clip (before exposure correction) as a separate asset so a
+            # later retry always reprocesses from the true source, never stacking filters.
+            if final_clip_path is not tmp_file:
+                try:
+                    raw_asset = storage.save_file(
+                        db,
+                        owner_id=project.owner_id,
+                        file_path=tmp_file,
+                        original_filename=f"{project.id}_scene_{scene.scene_index:02d}_raw.mp4",
+                        mime_type="video/mp4",
+                        asset_kind="video",
+                        project_id=project.id,
+                        extra_metadata={"flow2api_source_url": video_url, "raw_model_clip": True},
+                    )
+                    lighting_meta["raw_clip_media_id"] = raw_asset.id
+                except Exception as exc:  # non-fatal: corrected clip is what matters
+                    logger.warning("Could not store raw clip for scene %s: %s", scene.scene_index, exc)
             last_frame_asset = storage.save_file(
                 db,
                 owner_id=project.owner_id,
                 file_path=last_frame_file,
-                original_filename=f"{project.id}_scene_{scene.scene_index:02d}_last_frame.jpg",
-                mime_type="image/jpeg",
+                original_filename=f"{project.id}_scene_{scene.scene_index:02d}_last_frame.png",
+                mime_type="image/png",
                 asset_kind="image",
                 project_id=project.id,
-                extra_metadata={"derived_from_scene_video": scene.id, "frame_position": "last"},
+                extra_metadata={
+                    "derived_from_scene_video": scene.id,
+                    "frame_position": "last",
+                    "source_is_corrected_clip": final_clip_path is not tmp_file,
+                },
             )
 
         prev_videos = db.scalars(
@@ -976,7 +1219,12 @@ def run_scene_video_job(job_id: str) -> None:
             version=frame_version,
             is_active=True,
             generation_job_id=job.id,
-            continuity_metadata_json={"derived_from_video": media_asset.id, "position": "last_frame"},
+            continuity_metadata_json={
+                "derived_from_video": media_asset.id,
+                "position": "last_frame",
+                "used_for_next_scene_by": f"scene_{scene.scene_index + 1:02d}",
+                "lighting": lighting_meta,
+            },
         ))
 
         # Spec IX: Never assume clips are always exactly 8s; update actual duration from ffprobe!
@@ -1025,24 +1273,30 @@ ENHANCE_IMAGE_PROMPT = (
     "IMAGE RESTORATION ONLY. Re-render the supplied reference image (image 1) as a clean, sharp, "
     "high-quality still. Keep the exact same composition, framing, subject positions, pose, gestures, "
     "props, background, camera angle, perspective and crop: do NOT reframe, re-stage, add, remove or "
-    "move anything, and do NOT invent new people or objects. Only improve image quality: restore the "
-    "original natural colors (no dark, muddy, or crushed shadows), correct white balance, exposure, "
-    "contrast and saturation to a clean balanced look, remove heavy color casts, sensor noise and "
-    "compression artifacts, and make edges and faces sharp and detailed. EVERYONE visible (including "
-    "partly cropped or blurred people) must keep exactly the same identity and clothing as in image 1. "
-    "For a partly cut-off person or object at the frame edge, complete only that small cut-off area in "
-    "the same style; keep all other areas unchanged. Output a single still image at the reference's "
-    "aspect ratio."
+    "move anything, and do NOT invent new people or objects. CRITICAL: preserve the EXACT lighting, "
+    "exposure and white balance of image 1 - do not brighten, do not raise shadows, do not lift "
+    "midtones, do not change the overall brightness, and keep the same color mood and color grade. "
+    "The room may be naturally dim; keep it that dim. Only improve image quality: reduce sensor "
+    "noise and compression artifacts, restore fine edges and facial detail, and keep colors as close "
+    "to image 1 as possible (remove only an obvious incorrect color cast, never add a warm or cool "
+    "look). EVERYONE visible (including partly cropped or blurred people) must keep exactly the same "
+    "identity and clothing as in image 1. For a partly cut-off person or object at the frame edge, "
+    "complete only that small cut-off area in the same lighting; keep all other areas unchanged. "
+    "Output a single still image at the reference's aspect ratio with matching brightness."
 )
 
 
 @dramatiq.actor(max_retries=0, time_limit=1_200_000)
-def run_scene_image_enhance_job(job_id: str) -> None:
+def run_scene_image_enhance_job(job_id: str, source_media_id: Optional[str] = None) -> None:
     """Restore/beautify a scene's opening still before the video model animates it.
 
     Video models degrade and darken the opening frame when it comes from a cropped last frame.
     This re-renders the same composition at full quality and stores it as the scene's image
     only when it succeeds; on failure the original frame is kept so the pipeline can proceed.
+
+    `source_media_id` is the exact still the caller wants restored (e.g. the previous clip's
+    last frame that seeds this scene). When given, it is image 1, so the re-render opens on
+    that precise frame instead of assuming the scene's stored image is the source.
     """
     cleanup_stale_temp_dirs()
     db = SessionLocal()
@@ -1056,7 +1310,13 @@ def run_scene_image_enhance_job(job_id: str) -> None:
             _fail_job(db, job, scene, "NOT_FOUND", "Project or Scene no longer exists", scene_fail_status="draft")
             return
 
-        refs = assemble_image_enhance_references(db, project=project, scene=scene)
+        source_media_id = source_media_id or (job.result_json or {}).get("source_media_id")
+        source_asset = None
+        if source_media_id and db.get(MediaAsset, source_media_id):
+            source_asset = SceneAsset(media_asset_id=source_media_id)
+        refs = assemble_image_enhance_references(
+            db, project=project, scene=scene, current_scene_image=source_asset
+        )
         if not refs:
             _fail_job(
                 db, job, scene, "MISSING_SCENE_IMAGE",
@@ -1164,18 +1424,69 @@ def run_scene_image_enhance_job(job_id: str) -> None:
         publish_job_event(
             job.id,
             "progress",
-            {"status": "running", "progress_percent": 92, "status_message": "Saving restored frame to storage"},
+            {"status": "running", "progress_percent": 92, "status_message": "Matching restored frame lighting to Master"},
         )
         with TempWorkspaceManager(prefix="enh") as tmp_dir:
             ext = "jpg" if ".jpg" in result_url.lower() or ".jpeg" in result_url.lower() else "png"
             tmp_file = tmp_dir / f"scene_{scene.scene_index:02d}_enhanced.{ext}"
             client.download_temporary_asset(result_url, tmp_file, timeout=120.0)
-            mime = "image/jpeg" if ext == "jpg" else "image/png"
+
+            # The enhance prompt asks the model for "balanced exposure / no muddy
+            # shadows", which in practice brightens the frame ~2x. Re-anchor it to the
+            # approved Master's lighting before it becomes any later clip's opening frame.
+            # If the re-render is so blown out that a bounded correction cannot reach the
+            # Master level, discard it and keep the source (previous clip's last frame),
+            # which already matches the video chain.
+            stored_file = tmp_file
+            stored_ext = ext
+            lighting_meta: dict = {}
+            master_path = _master_reference_path(db, storage, project, scene, tmp_dir)
+            if master_path is not None:
+                corr = match_still_to_master(tmp_file, master_path, tmp_dir / "enhanced_matched.png")
+                lighting_meta = {
+                    "lighting_reference": "master",
+                    "lighting_applied": corr.applied,
+                    "lighting_reason": corr.reason,
+                    "lighting_reference_luma": corr.reference_luma,
+                    "lighting_source_luma": corr.source_luma,
+                    "lighting_gain": corr.gain,
+                }
+                if corr.applied:
+                    corrected_luma = measure_lighting(tmp_dir / "enhanced_matched.png")
+                    # Clipping guard: if even after correction the anchor is far above the
+                    # Master, the re-render lost highlight detail - never use it.
+                    if (
+                        corrected_luma is not None
+                        and corr.reference_luma is not None
+                        and corrected_luma.luma - corr.reference_luma > 0.12
+                    ):
+                        lighting_meta["lighting_discarded"] = "clipped re-render; kept source frame"
+                        logger.warning(
+                            "Scene %s enhance discarded: corrected luma %.3f still far from master %.3f",
+                            scene.scene_index, corrected_luma.luma, corr.reference_luma,
+                        )
+                        # Keep the source still instead of the brightened re-render: prefer
+                        # the exact frame this scene was seeded from, else its stored image.
+                        fallback_media_id = source_asset.media_asset_id if source_asset is not None else None
+                        if fallback_media_id is None:
+                            own = get_active_scene_image_asset(db, scene.id)
+                            fallback_media_id = own.media_asset_id if own is not None else None
+                        if fallback_media_id is not None:
+                            src_media = db.get(MediaAsset, fallback_media_id)
+                            if src_media is not None:
+                                stored_file = storage.copy_asset_to_path(src_media, tmp_dir / "source_frame.png")
+                                stored_ext = "png"
+                    else:
+                        stored_file = tmp_dir / "enhanced_matched.png"
+                        stored_ext = "png"
+                logger.info("Scene %s enhance lighting: %s", scene.scene_index, corr.reason)
+
+            mime = "image/png" if stored_ext == "png" else "image/jpeg"
             media_asset = storage.save_file(
                 db,
                 owner_id=project.owner_id,
-                file_path=tmp_file,
-                original_filename=f"{project.id}_scene_{scene.scene_index:02d}_enhanced.{ext}",
+                file_path=stored_file,
+                original_filename=f"{project.id}_scene_{scene.scene_index:02d}_enhanced.{stored_ext}",
                 mime_type=mime,
                 asset_kind="image",
                 project_id=project.id,
@@ -1184,6 +1495,7 @@ def run_scene_image_enhance_job(job_id: str) -> None:
                     "references": ref_summary,
                     "image_enhancement": True,
                     "derived_from_scene": scene.id,
+                    **lighting_meta,
                 },
             )
 

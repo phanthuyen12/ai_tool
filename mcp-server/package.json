@@ -1,0 +1,22 @@
+{
+  "name": "ai-video-studio-mcp",
+  "version": "0.1.0",
+  "description": "MCP server exposing the AI Video Studio REST API to AI agents (Claude Desktop, Cursor, etc.)",
+  "type": "module",
+  "bin": {
+    "ai-video-studio-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsc --watch"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

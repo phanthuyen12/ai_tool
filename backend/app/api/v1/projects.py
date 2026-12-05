@@ -8,9 +8,10 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.entities import Character, GenerationJob, Project, Script, Scene, User
-from app.schemas.studio import ProjectCreate, ProjectResponse, ProjectUpdate
+from app.schemas.studio import ProjectCloneRequest, ProjectCreate, ProjectResponse, ProjectUpdate
 from app.services.serializers import serialize_project
 from app.services.provider_config import get_effective_runtime_config
+from app.services.project_clone import clone_project
 from app.workers.project_pipeline import run_project_auto_production
 
 router = APIRouter(prefix="/projects", tags=["projects"])
@@ -25,6 +26,35 @@ def _model_for_aspect(model: str, aspect_ratio: str) -> str:
     if aspect_ratio == "1:1" and ("portrait" in model or "landscape" in model):
         return model.replace("portrait", "square").replace("landscape", "square")
     return model
+
+
+def _required_direction(aspect_ratio: str) -> str:
+    return "landscape" if aspect_ratio == "16:9" else "square" if aspect_ratio == "1:1" else "portrait"
+
+
+def _validate_video_model(model: str, aspect_ratio: str) -> None:
+    """Refuse a video model that cannot produce the project canvas.
+
+    Previously a manual/stale selection (e.g. a portrait Omni model on a 16:9
+    project) was accepted and the pipeline rendered at the wrong ratio, then failed
+    only at render time with an ASPECT_MISMATCH. Rejecting early keeps the selected
+    model authoritative: what the user picks is what actually gets generated.
+    """
+    mid = (model or "").lower()
+    if not mid:
+        raise HTTPException(status_code=422, detail="Video model is required.")
+    direction = _required_direction(aspect_ratio)
+    wrong = [w for w in ("portrait", "landscape", "square") if w != direction and w in mid]
+    # Veo R2V/I2V and Omni tiers encode the canvas in their id; generic aliases
+    # (omni-1.2-flash, veo-3.1-lite) let the provider pick, so they are allowed.
+    if wrong and not (direction in mid):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Video model '{model}' tạo khung {wrong[0]}, không khớp tỷ lệ dự án {aspect_ratio}. "
+                f"Chọn model có '{direction}'."
+            ),
+        )
 
 
 @router.post("/{project_id}/auto-produce", status_code=status.HTTP_202_ACCEPTED)
@@ -96,6 +126,7 @@ def create_project(
     language = (payload.language or runtime.default_language or "vi-VN").strip()
     voice_mode = payload.voice_mode or runtime.default_voice_mode or "ai_generated"
     script_mode = payload.script_mode or "ai_presenter"
+    _validate_video_model(_model_for_aspect(payload.video_model.strip(), payload.aspect_ratio), payload.aspect_ratio)
     voice_description = (payload.voice_description or runtime.default_voice_description).strip()
     timeline_cfg: dict = {"voice_description": voice_description}
     conv_ids = [cid.strip() for cid in (payload.conversation_character_ids or []) if cid and cid.strip()][:3]
@@ -134,6 +165,7 @@ def create_project(
         global_rules=payload.global_rules.strip(),
         character_schedule_json=[s.model_dump() for s in payload.character_schedule_json],
         auto_approve_master=payload.auto_approve_master,
+        image_enhance_enabled=payload.image_enhance_enabled,
         status="draft",
     )
     db.add(project)
@@ -181,6 +213,11 @@ def update_project(
         target_aspect = data["aspect_ratio"]
         data["image_model"] = _model_for_aspect(data.get("image_model", project.image_model), target_aspect)
         data["video_model"] = _model_for_aspect(data.get("video_model", project.video_model), target_aspect)
+    if data.get("video_model") is not None:
+        _validate_video_model(
+            _model_for_aspect(data["video_model"], data.get("aspect_ratio", project.aspect_ratio)),
+            data.get("aspect_ratio", project.aspect_ratio),
+        )
     if "character_schedule_json" in data and payload.character_schedule_json is not None:
         data["character_schedule_json"] = [s.model_dump() for s in payload.character_schedule_json]
     for k, v in data.items():
@@ -188,6 +225,28 @@ def update_project(
     db.commit()
     db.refresh(project)
     return serialize_project(db, project)
+
+
+@router.post("/{project_id}/clone", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
+def clone_project_endpoint(
+    project_id: str,
+    payload: ProjectCloneRequest = ProjectCloneRequest(),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Duplicate a project with all scripts, scenes, prompts and active media."""
+    project = db.get(Project, project_id)
+    if not project or project.owner_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Project not found")
+    clone = clone_project(
+        db,
+        source=project,
+        owner_id=current_user.id,
+        new_name=payload.name,
+    )
+    db.commit()
+    db.refresh(clone)
+    return serialize_project(db, clone)
 
 
 @router.delete("/{project_id}", status_code=204)

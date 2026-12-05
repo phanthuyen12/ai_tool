@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { FolderKanban, Plus, Trash2, Play, Pause, Square } from "lucide-react";
+import { FolderKanban, Plus, Trash2, Play, Pause, Square, Copy } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { useToastStore } from "@/lib/store";
 import type { AIModelEntry, Background, Batch, Character, Project, ProviderSetting } from "@/lib/types";
@@ -67,6 +67,24 @@ export default function ProjectsPage() {
 
   const imageModels = (modelsQuery.data?.models || []).filter((m) => m.type === "image");
   const videoModels = (modelsQuery.data?.models || []).filter((m) => m.type === "video");
+  const aspectDirection = aspect === "16:9" ? "landscape" : aspect === "1:1" ? "square" : "portrait";
+  // Only offer models that actually produce this project's canvas. Mixing e.g. a
+  // portrait Omni model into a 16:9 project is what caused wrong-ratio renders.
+  const matchingVideoModels = videoModels.filter((m) => m.id.toLowerCase().includes(aspectDirection));
+  const selectableVideoModels = matchingVideoModels.length > 0 ? matchingVideoModels : videoModels;
+  const videoModelMatchesAspect = videoModel.toLowerCase().includes(aspectDirection);
+  const videoModelMismatch = !!videoModel && !videoModelMatchesAspect;
+
+  // Drop a stale selection (previous portrait default) once the user switches
+  // aspect ratio, so the form always submits a model for the chosen canvas.
+  useEffect(() => {
+    if (!videoModelMismatch) return;
+    const preferred = videoModels.find((model) => model.id ===
+      (aspect === "16:9" ? "omni-1.2-flash-8s-landscape" : aspect === "1:1" ? "omni-1.2-flash-8s-square" : "omni-1.2-flash-8s-portrait"));
+    const replacement = matchingVideoModels[0] || preferred;
+    if (replacement) setVideoModel(replacement.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aspect, videoModelMismatch, matchingVideoModels.length, videoModels.length]);
 
   function changeAspect(next: typeof aspect) {
     setAspect(next);
@@ -147,6 +165,17 @@ export default function ProjectsPage() {
       qc.invalidateQueries({ queryKey: ["projects"] });
       pushToast({ title: "Đã xóa dự án", variant: "info" });
     },
+  });
+
+  const cloneMutation = useMutation({
+    mutationFn: ({ id, name }: { id: string; name?: string }) =>
+      apiFetch<Project>(`/projects/${id}/clone`, { method: "POST", body: JSON.stringify({ name }) }),
+    onSuccess: (clone) => {
+      qc.invalidateQueries({ queryKey: ["projects"] });
+      pushToast({ title: "Đã nhân bản dự án", description: clone.name, variant: "success" });
+    },
+    onError: (err: unknown) =>
+      pushToast({ title: "Không thể nhân bản dự án", description: err instanceof Error ? err.message : "Lỗi không xác định", variant: "error" }),
   });
 
   const createBatchMutation = useMutation({
@@ -270,16 +299,29 @@ export default function ProjectsPage() {
           </div>
 
           <div>
-            <div className="mb-1 flex items-center justify-between"><label htmlFor="project-topic" className="block text-xs text-slate-500">{scriptMode === "literal" ? "Kịch bản / Mô tả cảnh quay (nguyên văn) *" : "Chủ đề / Kịch bản *"}</label><span className={`text-xs ${topic.length >= 950 ? "text-amber-700" : "text-slate-400"}`}>{topic.length}/1000</span></div>
-            <input
-              id="project-topic"
-              value={topic}
-              onChange={(e) => setTopic(e.target.value)}
-              placeholder={scriptMode === "literal" ? "VD: Người đàn ông ngồi trước máy tính, mệt mỏi, ngáp, rồi gục đầu ngủ..." : "VD: Smart Money Concepts Liquidity Sweep"}
-              maxLength={1000}
-              required
-              className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900"
-            />
+            <div className="mb-1 flex items-center justify-between"><label htmlFor="project-topic" className="block text-xs text-slate-500">{scriptMode === "literal" ? "Kịch bản / Mô tả cảnh quay (nguyên văn) *" : "Chủ đề / Kịch bản *"}</label><span className={`text-xs ${topic.length >= 4750 ? "text-amber-700" : "text-slate-400"}`}>{topic.length}/5000</span></div>
+            {scriptMode === "literal" ? (
+              <textarea
+                id="project-topic"
+                value={topic}
+                onChange={(e) => setTopic(e.target.value)}
+                placeholder="VD: Người đàn ông ngồi trước máy tính, mệt mỏi, ngáp, rồi gục đầu ngủ..."
+                maxLength={5000}
+                required
+                rows={8}
+                className="w-full resize-y rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900"
+              />
+            ) : (
+              <input
+                id="project-topic"
+                value={topic}
+                onChange={(e) => setTopic(e.target.value)}
+                placeholder="VD: Smart Money Concepts Liquidity Sweep"
+                maxLength={5000}
+                required
+                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900"
+              />
+            )}
             {scriptMode === "literal" && (
               <p className="mt-1 text-xs text-slate-400">Toàn bộ nội dung trên sẽ được chia đúng theo trình tự cho từng cảnh. Nếu chọn "Không lời thoại" ở Nguồn giọng, nó trở thành hành động hình ảnh; nếu có giọng, nó sẽ được đọc nguyên văn.</p>
             )}
@@ -402,7 +444,7 @@ export default function ProjectsPage() {
                 onChange={(e) => setVideoModel(e.target.value)}
                 className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 font-mono"
               >
-                {videoModels.map((m) => (
+                {selectableVideoModels.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.id}
                   </option>
@@ -414,6 +456,11 @@ export default function ProjectsPage() {
                 onChange={(e) => setVideoModel(e.target.value)}
                 className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 font-mono"
               />
+            )}
+            {videoModelMismatch && (
+              <p className="mt-1 rounded-lg bg-amber-50 px-2 py-1 text-[11px] text-amber-800">
+                Model này không tạo đúng tỷ lệ {aspect}. Chọn model có “{aspectDirection}” để render đúng khung hình.
+              </p>
             )}
           </div>
 
@@ -433,7 +480,8 @@ export default function ProjectsPage() {
 
           <button
             type="submit"
-            disabled={createMutation.isPending}
+            disabled={createMutation.isPending || videoModelMismatch}
+            title={videoModelMismatch ? `Chọn video model cho tỷ lệ ${aspect}` : undefined}
             className="w-full rounded-xl bg-green-600 hover:bg-green-700 disabled:opacity-50 py-2.5 text-xs font-semibold text-white shadow-sm shadow-green-600/20 transition"
           >
             {createMutation.isPending ? "Đang tạo..." : "Tạo Dự án"}
@@ -471,6 +519,17 @@ export default function ProjectsPage() {
                   >
                     Mở Studio →
                   </Link>
+                  <button
+                    onClick={() => {
+                      const name = window.prompt("Tên dự án mới (sao chép kịch bản, cảnh, ảnh & video):", `${p.name} (Bản sao)`);
+                      if (name !== null && name.trim()) cloneMutation.mutate({ id: p.id, name: name.trim() });
+                    }}
+                    disabled={cloneMutation.isPending}
+                    className="text-slate-400 hover:text-green-600 p-1.5 disabled:opacity-40"
+                    title="Nhân bản dự án"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                  </button>
                   <button
                     onClick={() => deleteMutation.mutate(p.id)}
                     className="text-slate-400 hover:text-rose-500 p-1.5"

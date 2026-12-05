@@ -108,6 +108,8 @@ def _install_fakes(monkeypatch, scene_indexes, calls):
         lambda db, sid: _Obj(media_asset_id=f"vid-{sid}") if sid in state["videos"] else None,
     )
     monkeypatch.setattr(pipeline, "approve_scene_image", lambda db, scene: [])
+    # Scenes 2+ open on the previous clip's exact last frame; the pipeline no longer runs
+    # an enhance/restore pass on it, so this helper must not be referenced anymore.
     monkeypatch.setattr(
         pipeline,
         "_new_child_job",
@@ -157,12 +159,10 @@ def test_pipeline_runs_image_then_video_per_scene(monkeypatch):
 
     pipeline.run_project_auto_production.fn("parent-1")
 
-    # Scene-by-scene chain, not all images first. Enhance only runs for scenes that have
-    # their OWN image (scene 1 here); scenes 2+ are seeded from the previous clip's final
-    # frame, which must NOT be re-rendered as if it were a separate scene image.
+    # Scene 1: own image -> video. Scenes 2+ open on the previous clip's exact last frame
+    # with NO enhance/restore pass, so the chain is image -> video -> video -> video.
     assert calls == [
         "scene_image",
-        "scene_image_enhance",
         "scene_video",
         "scene_video",
         "scene_video",
@@ -179,24 +179,10 @@ def test_pipeline_only_generates_scene_one_image(monkeypatch):
     assert calls.count("scene_image") == 1
 
 
-def test_pipeline_skips_image_restore_when_disabled(monkeypatch):
+def test_pipeline_never_enhances_opening_frames(monkeypatch):
     calls = []
-    state = _install_fakes(monkeypatch, [1], calls)
-    # Toggle the flag on the shared fake project.
-    original_session = pipeline.SessionLocal
-
-    class _NoEnhanceSession:
-        def __enter__(self):
-            db = original_session().__enter__()
-            db.project.image_enhance_enabled = False
-            return db
-
-        def __exit__(self, *exc):
-            return False
-
-    monkeypatch.setattr(pipeline, "SessionLocal", _NoEnhanceSession)
+    _install_fakes(monkeypatch, [1, 2, 3], calls)
 
     pipeline.run_project_auto_production.fn("parent-1")
 
     assert "scene_image_enhance" not in calls
-    assert calls == ["scene_image", "scene_video", "project_render"]

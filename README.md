@@ -115,17 +115,26 @@ Bộ test kiểm tra:
 
 ---
 
-## 5. Triển khai VPS gọn nhẹ (Docker Compose)
+## 5. Triển khai VPS gọn nhẹ (PM2)
+
+Backend/worker/frontend chạy trực tiếp trên host bằng **PM2** (không cần `docker build`).
+PostgreSQL + Redis vẫn chạy bằng Docker (bind `127.0.0.1`):
+
+```bash
+# 1. Hạ tầng: Postgres + Redis (dùng chung volume deployment_postgres_data / deployment_redis_data)
+docker compose -f deployment/docker-compose.infra.yml up -d
+
+# 2. Build frontend + cài deps backend + migrate + start PM2
+deployment/pm2/deploy.sh
+```
+
+Cấu hình PM2 nằm ở `deployment/pm2/ecosystem.config.cjs` (`ai-studio-api`:8010, `ai-studio-worker`, `ai-studio-web`:3010).
+Các lệnh thường dùng: `pm2 status`, `pm2 logs ai-studio-api`, `pm2 reload deployment/pm2/ecosystem.config.cjs --update-env`.
+Nginx trên host (`tool-veo3.aetrading.vn`) vẫn proxy tới cổng 3010 như trước.
 
 Thiết kế tối ưu cho VPS nhỏ (~58 GB ổ cứng, không tải model AI nội bộ):
 - Giới hạn `WORKER_VIDEO_CONCURRENCY=1`, `FFMPEG_THREADS=2`.
 - Tự động dọn `/tmp/ai-video-studio` sau mỗi job và chặn job mới nếu dung lượng trống xuống dưới `MIN_FREE_DISK_GB`.
-
-```bash
-cp .env.example .env
-# Điền FLOW2API_API_KEY, mật khẩu DB/JWT và cấu hình R2/Cloudinary nếu dùng trên VPS
-docker compose -f deployment/docker-compose.yml up -d --build
-```
 
 ---
 

@@ -194,7 +194,7 @@ class CharacterScheduleSlot(BaseModel):
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     topic_category: str = "education"
-    topic: str = Field(min_length=1, max_length=1000)
+    topic: str = Field(min_length=1, max_length=5000)
     goal_description: str = ""
     language: Optional[str] = None
     target_duration_seconds: int = Field(default=60, ge=4, le=600)
@@ -216,12 +216,17 @@ class ProjectCreate(BaseModel):
     character_schedule_json: list[CharacterScheduleSlot] = Field(default_factory=list)
     conversation_character_ids: Optional[list[str]] = None
     auto_approve_master: bool = False
+    image_enhance_enabled: bool = True
+
+
+class ProjectCloneRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
 
 
 class ProjectUpdate(BaseModel):
     name: Optional[str] = None
     topic_category: Optional[str] = None
-    topic: Optional[str] = Field(default=None, max_length=1000)
+    topic: Optional[str] = Field(default=None, max_length=5000)
     goal_description: Optional[str] = None
     language: Optional[str] = None
     target_duration_seconds: Optional[int] = Field(default=None, ge=4, le=600)
@@ -240,6 +245,7 @@ class ProjectUpdate(BaseModel):
     character_schedule_json: Optional[list[CharacterScheduleSlot]] = None
     conversation_character_ids: Optional[list[str]] = None
     auto_approve_master: Optional[bool] = None
+    image_enhance_enabled: Optional[bool] = None
     status: Optional[str] = None
 
 
@@ -266,6 +272,7 @@ class ProjectResponse(BaseModel):
     character_schedule_json: list[dict[str, Any]]
     timeline_config_json: dict[str, Any]
     auto_approve_master: bool
+    image_enhance_enabled: bool = True
     status: str
     scene_count: int = 0
     ready_images_count: int = 0

@@ -74,8 +74,13 @@ class Settings(BaseSettings):
     temp_max_age_seconds: int = Field(default=7200, ge=300)
     min_free_disk_gb: float = Field(default=2.0, ge=0.2)
     ffmpeg_threads: int = Field(default=2, ge=1, le=16)
-    ffmpeg_preset: str = "veryfast"
-    ffmpeg_crf: int = Field(default=23, ge=16, le=32)
+    ffmpeg_preset: str = "slow"
+    # Master CRF used for the canonical (one-time) scene normalization. Everything
+    # downstream (stabilization, junction matching, final stitch/overlays) re-encodes
+    # from this master, so it must be near-lossless (CRF 16) to avoid visible
+    # generational quality loss. The final delivery encode uses ffmpeg_crf below.
+    ffmpeg_master_crf: int = Field(default=16, ge=12, le=20)
+    ffmpeg_crf: int = Field(default=18, ge=12, le=32)
 
     @property
     def normalized_flow2api_base_url(self) -> str:

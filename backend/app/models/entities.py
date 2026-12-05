@@ -201,7 +201,7 @@ class Project(Base, TimestampMixin):
     owner_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     topic_category: Mapped[str] = mapped_column(String(64), default="education", nullable=False)
-    topic: Mapped[str] = mapped_column(String(1000), nullable=False)
+    topic: Mapped[str] = mapped_column(String(5000), nullable=False)
     goal_description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     language: Mapped[str] = mapped_column(String(32), default="en-US", nullable=False)
     target_duration_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
@@ -248,6 +248,7 @@ class Project(Base, TimestampMixin):
         nullable=False,
     )
     auto_approve_master: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    image_enhance_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="draft", nullable=False, index=True)
 
 
@@ -425,7 +426,7 @@ class BatchItem(Base, TimestampMixin):
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
     item_index: Mapped[int] = mapped_column(Integer, nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
-    topic_variant: Mapped[str] = mapped_column(String(1000), default="", nullable=False)
+    topic_variant: Mapped[str] = mapped_column(String(5000), default="", nullable=False)
     script_id: Mapped[Optional[str]] = mapped_column(
         ForeignKey("scripts.id", ondelete="SET NULL"), nullable=True
     )

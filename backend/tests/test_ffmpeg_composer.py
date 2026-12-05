@@ -1,6 +1,8 @@
 import subprocess
 from pathlib import Path
 
+from PIL import Image
+
 from app.services.media_storage.base import TempWorkspaceManager
 from app.services.video_editor.composer import (
     TimelineClipInput,
@@ -126,3 +128,80 @@ def test_ffmpeg_compose_with_crossfade_transition():
         assert p.has_audio is True
         # 2.0 + 2.0 + 2.0 - 2 * 0.4 = 5.2s
         assert 4.8 <= p.duration <= 5.6
+
+
+def _make_tinted_clip(dest: Path, duration: float, tint: tuple[float, float, float]) -> Path:
+    """Colored wall + a colored 'window' region, with only a colorbalance cast."""
+    rr, gg, bb = tint
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", f"color=c=0xB0AA94:s=1280x720:d={duration}:r=24",
+        "-vf", f"drawbox=x=60:y=40:w=360:h=420:color=0x6F8F46:t=fill,"
+               f"colorchannelmixer=rr={rr}:gg={gg}:bb={bb}",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(dest),
+    ]
+    subprocess.run(cmd, check=True, timeout=60)
+    return dest
+
+
+def test_color_balance_measurement_is_brightness_independent(tmp_path: Path):
+    from app.services.video_editor.composer import sample_color_balance
+
+    def render(name: str, rgb: tuple[int, int, int]) -> Path:
+        path = tmp_path / f"{name}.png"
+        Image.new("RGB", (200, 200), rgb).save(path)
+        return path
+
+    # Same cast (R > B), different exposure -> same measured balance.
+    fa = sample_color_balance(render("dim", (150, 145, 126)), (0.5, 0.5, 0.5))
+    fb = sample_color_balance(render("bright", (200, 193, 168)), (0.5, 0.5, 0.5))
+    assert all(abs(x - y) < 0.03 for x, y in zip(fa, fb))
+    # A visible warm cast must still be detected.
+    warm = sample_color_balance(render("warm", (200, 186, 150)), (0.5, 0.5, 0.5))
+    assert warm[2] > 1.05, warm
+
+
+def test_compose_removes_cumulative_color_cast():
+    with TempWorkspaceManager(prefix="test_color") as tmp_dir:
+        clips = []
+        tints = [(0.82, 0.78, 0.74), (0.86, 0.79, 0.72), (0.90, 0.80, 0.71)]
+        for i, tint in enumerate(tints, start=1):
+            clips.append(TimelineClipInput(
+                scene_index=i,
+                video_path=_make_tinted_clip(tmp_dir / f"tint{i}.mp4", 1.5, tint),
+                caption_text="",
+            ))
+        out_mp4 = tmp_dir / "graded.mp4"
+        compose_timeline_video(
+            clips=clips,
+            workspace_dir=tmp_dir,
+            output_mp4_path=out_mp4,
+            output_srt_path=tmp_dir / "graded.srt",
+            output_thumb_path=tmp_dir / "graded.jpg",
+            aspect_ratio="16:9",
+            export_quality="720p",
+            color_match=True,
+            apply_color_grade=False,
+        )
+        assert out_mp4.exists()
+        frames = []
+        for i, ts in enumerate((0.2, 1.7, 3.2)):
+            f = tmp_dir / f"frame{i}.png"
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{ts}",
+                            "-i", str(out_mp4), "-frames:v", "1", str(f)], check=True)
+            frames.append(f)
+
+        def wall_rb(path: Path) -> float:
+            with Image.open(path) as img:
+                w, h = img.size
+                # Sample the flat background only (right of the 'window' box).
+                px = list(img.crop((int(0.55 * w), int(0.08 * h), int(0.90 * w), int(0.40 * h)))
+                          .convert("RGB").getdata())
+            r = sum(p[0] for p in px) / len(px)
+            b = sum(p[2] for p in px) / len(px)
+            return r - b
+
+        deltas = [wall_rb(f) for f in frames]
+        # Before the fix the cast grew on every scene (source R-B drifts ~8 per scene);
+        # after matching, frames must sit within a few levels of each other.
+        assert max(deltas) - min(deltas) <= 15.0, deltas

@@ -225,8 +225,9 @@ def build_image_prompt_layers(
             "Maintain the same character appearance, same workstation, same office layout, "
             "same lighting and matching camera angle. "
             "Never copy the face or clothing of the person in the master frame; keep the same person as the character reference. "
-            f"Only modify the character's pose according to Scene {scene.scene_index:02d} requirements. "
-            f"Do not recreate the environment.{prev_clause}"
+            f"Only modify the character's pose and action according to Scene {scene.scene_index:02d} requirements. "
+            "Keep the room, furniture, props and lighting exactly as in the master/background reference - do not "
+            f"redesign the set, but do follow this scene's described action within that same room.{prev_clause}"
         )
 
     neg_parts = [
@@ -258,15 +259,26 @@ def build_image_prompt_layers(
         ),
         "background_rules": format_background_rules(background),
         "scene_description": (
-            f"Scene {scene.scene_index:02d} ({scene.title}): "
+            f"Scene {scene.scene_index:02d} ({scene.title}) - what this still must depict: "
             + (
-                f"Show {participants_text} seated comfortably together in the same frame, facing and interacting with one another naturally for a conversation. "
+                f"show {participants_text} seated comfortably together in the same frame, facing and interacting with one another naturally for a conversation. "
                 if is_multi_person_dialogue
                 else ""
             )
-            + f"{scene.character_action or 'Presenter positioned calmly facing the camera.'}"
+            + f"{scene.character_action or 'Presenter positioned calmly facing the camera.'} "
+            "This scene description is the source of truth for the subject, pose, expression and action; "
+            "the reference images must be adapted to it, never copied literally."
         ),
-        "continuity_instructions": continuity,
+        "continuity_instructions": (
+            f"{continuity} "
+            "Reference images: image 1 is the approved master image (the room, lighting and color baseline); "
+            "the following images are the character and/or background references. Each reference is a separate "
+            "source - combine them into ONE new photo-realistic frame: take the room, background and lighting only "
+            "from the background/master reference, and the person's face, hair, body and clothing only from the "
+            "character reference. Do NOT reproduce any reference photo as-is, do NOT reuse the portrait's plain "
+            "backdrop, crop or studio framing, and do NOT create a collage or split image. The output is a single "
+            "image of this scene's action staged inside the chosen environment."
+        ),
         "dialogue": "",  # Image prompt carries visual mood; spoken words live in Video Prompt B
         "camera_instructions": f"{scene.camera_motion or 'Medium shot, eye-level camera'}, {aspect_text}, {style_text} photography.",
         "negative_constraints": "Negative constraints: " + ", ".join(neg_parts) + ".",

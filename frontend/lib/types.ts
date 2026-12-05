@@ -120,6 +120,7 @@ export interface Project {
   character_schedule_json: CharacterScheduleSlot[];
   timeline_config_json: Record<string, unknown>;
   auto_approve_master: boolean;
+  image_enhance_enabled: boolean;
   status: string;
   scene_count: number;
   ready_images_count: number;

@@ -1,8 +1,8 @@
 import type { NextConfig } from "next";
 
-// In Docker the API is reachable at http://backend:8000 (compose service name).
-// Running locally outside Docker, override with INTERNAL_API_URL=http://127.0.0.1:8010.
-const internalApi = process.env.INTERNAL_API_URL || "http://backend:8000";
+// Resolved at BUILD time (baked into routes-manifest.json). Defaults to the host
+// backend used by PM2; in Docker set INTERNAL_API_URL=http://backend:8000 (service name).
+const internalApi = process.env.INTERNAL_API_URL || "http://127.0.0.1:8010";
 
 const nextConfig: NextConfig = {
   output: "standalone",

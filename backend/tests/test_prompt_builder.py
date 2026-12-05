@@ -110,7 +110,11 @@ def test_build_image_prompt_master_and_continuity_layers():
         has_prev_scene=False,
     )
     assert "primary continuity reference" in layers2["continuity_instructions"]
-    assert "Do not recreate the environment" in compiled2
+    # The set must stay as in the reference, while the scene's own action still drives the shot.
+    assert "do not redesign the set" in compiled2
+    assert "follow this scene's described action" in compiled2
+    # References are separate sources; they must not be copied verbatim into the still.
+    assert "Do NOT reproduce any reference photo as-is" in compiled2
 
 
 def test_locked_prompt_layers_are_preserved():

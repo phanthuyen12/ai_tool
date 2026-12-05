@@ -16,6 +16,7 @@ import {
   Lock,
   X,
   Square,
+  Sparkles,
 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { useToastStore } from "@/lib/store";
@@ -170,6 +171,22 @@ export default function ProjectStudioPage() {
     },
   });
 
+  const enhanceImageMutation = useMutation({
+    mutationFn: (sceneId: string) => apiFetch(`/scenes/${sceneId}/enhance-image`, { method: "POST", body: JSON.stringify({}) }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["scenes", projectId] });
+      pushToast({ title: "Đã đưa vào hàng đợi làm nét & cân màu ảnh", description: "Bố cục giữ nguyên, chỉ làm đẹp màu và độ nét", variant: "info" });
+    },
+    onError: (err: unknown) => pushToast({ title: "Không thể làm nét ảnh", description: err instanceof Error ? err.message : "Lỗi không xác định", variant: "error" }),
+  });
+
+  const toggleEnhanceMutation = useMutation({
+    mutationFn: (enabled: boolean) =>
+      apiFetch(`/projects/${projectId}`, { method: "PATCH", body: JSON.stringify({ image_enhance_enabled: enabled }) }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["project", projectId] }),
+    onError: (err: unknown) => pushToast({ title: "Không thể lưu cài đặt", description: err instanceof Error ? err.message : "Lỗi không xác định", variant: "error" }),
+  });
+
   const genVideoMutation = useMutation({
     mutationFn: (sceneId: string) => apiFetch(`/scenes/${sceneId}/generate-video`, { method: "POST", body: JSON.stringify({ force: true }) }),
     onSuccess: () => {
@@ -307,6 +324,10 @@ export default function ProjectStudioPage() {
                 Ghi đè cả cảnh đã khoá/đã duyệt
               </label>
             )}
+            <label className="flex items-center gap-1.5 text-[11px] text-slate-500" title="Sau khi cắt frame cuối từ video trước, render lại ảnh để làm nét và cân màu (giữ nguyên bố cục) rồi mới tạo video">
+              <input type="checkbox" checked={project.image_enhance_enabled} disabled={toggleEnhanceMutation.isPending} onChange={(e) => toggleEnhanceMutation.mutate(e.target.checked)} />
+              Làm nét & cân màu ảnh trước khi tạo video
+            </label>
             <button
               onClick={() => generateScriptMutation.mutate()}
               disabled={generateScriptMutation.isPending}
@@ -340,12 +361,14 @@ export default function ProjectStudioPage() {
                   onGenImage={() => genImageMutation.mutate(scene.id)}
                   onApprove={() => approveMutation.mutate(scene.id)}
                   onGenVideo={() => genVideoMutation.mutate(scene.id)}
+                  onEnhanceImage={() => enhanceImageMutation.mutate(scene.id)}
                   onSaveScene={(changes) => updateSceneMutation.mutate({ sceneId: scene.id, changes })}
                   onApplySuggestion={(kind, suggestion) => applySceneSuggestion(scene, kind, suggestion)}
                   savePending={updateSceneMutation.isPending && updateSceneMutation.variables?.sceneId === scene.id}
                   genImagePending={genImageMutation.isPending && genImageMutation.variables === scene.id}
                   approvePending={approveMutation.isPending && approveMutation.variables === scene.id}
                   genVideoPending={genVideoMutation.isPending && genVideoMutation.variables === scene.id}
+                  enhancePending={enhanceImageMutation.isPending && enhanceImageMutation.variables === scene.id}
                 />
               ))}
             </div>
@@ -429,12 +452,14 @@ function SceneCard({
   onGenImage,
   onApprove,
   onGenVideo,
+  onEnhanceImage,
   onSaveScene,
   onApplySuggestion,
   savePending,
   genImagePending,
   approvePending,
   genVideoPending,
+  enhancePending,
 }: {
   scene: Scene;
   autoApprove: boolean;
@@ -442,12 +467,14 @@ function SceneCard({
   onGenImage: () => void;
   onApprove: () => void;
   onGenVideo: () => void;
+  onEnhanceImage: () => void;
   onSaveScene: (changes: Record<string, string>) => void;
   onApplySuggestion: (kind: "image" | "video", suggestion: string) => void;
   savePending: boolean;
   genImagePending: boolean;
   approvePending: boolean;
   genVideoPending: boolean;
+  enhancePending: boolean;
 }) {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -459,9 +486,12 @@ function SceneCard({
   const isApproved = scene.approval_status === "approved" || autoApprove;
   const hasVideo = !!scene.video_url;
   const gateBlocked = !scene.is_master_scene && !masterReady;
-  // Scenes 2+ open on the previous clip's last frame, so their clip can be generated
-  // without a still of their own.
-  const videoReady = hasImage && isApproved;
+  // Scene 1 opens on its own Master Image (must be approved). Scenes 2+ open on the
+  // previous clip's final frame, so they can generate their clip without a separate
+  // approval step; the frame + character identity are sent as references.
+  const canGenerateVideo = scene.is_master_scene
+    ? hasImage && isApproved
+    : hasImage || hasVideo;
 
   return (
     <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 flex flex-col md:flex-row gap-4">
@@ -532,10 +562,24 @@ function SceneCard({
             {genImagePending ? "Đang sinh ảnh..." : hasImage ? "Sinh lại ảnh" : "Sinh ảnh"}
           </button>
 
-          {hasImage && !isApproved && (
+          {(hasImage || hasVideo) && !gateBlocked && (
+            <button
+              type="button"
+              onClick={onEnhanceImage}
+              disabled={enhancePending}
+              title="Render lại ảnh mở cảnh để làm nét và cân màu, giữ nguyên bố cục — rồi tạo video từ ảnh đó"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 transition"
+            >
+              <Sparkles className="w-3 h-3 text-green-600" />
+              {enhancePending ? "Đang làm nét..." : "Làm nét ảnh"}
+            </button>
+          )}
+
+          {hasImage && !isApproved && scene.is_master_scene && (
             <button
               onClick={onApprove}
               disabled={approvePending}
+              title="Duyệt ảnh Master Image của dự án"
               className="inline-flex items-center gap-1.5 rounded-lg bg-green-600 hover:bg-green-700 disabled:opacity-50 px-2.5 py-1.5 text-[11px] font-semibold text-white transition"
             >
               <CheckCircle2 className="w-3 h-3" />
@@ -543,7 +587,7 @@ function SceneCard({
             </button>
           )}
 
-          {(videoReady || (hasVideo && !hasImage)) && (
+          {canGenerateVideo && (
             <button
               onClick={onGenVideo}
               disabled={genVideoPending}
@@ -557,7 +601,7 @@ function SceneCard({
         </div>
         <div className="grid gap-2 border-t border-slate-200 pt-3 md:grid-cols-2">
           <label className="text-[11px] font-medium text-slate-600">Góp ý tạo lại ảnh<textarea value={imageSuggestion} onChange={(event) => setImageSuggestion(event.target.value)} rows={2} placeholder="Ví dụ: đổi góc máy sang trung cảnh, giữ nguyên gương mặt và ánh sáng…" className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs" /><button type="button" disabled={!imageSuggestion.trim() || genImagePending || gateBlocked} onClick={() => { onApplySuggestion("image", imageSuggestion); setImageSuggestion(""); }} className="mt-1 rounded-lg border border-green-200 bg-green-50 px-2.5 py-1.5 text-[11px] font-semibold text-green-800 disabled:opacity-40">Lưu góp ý & tạo lại ảnh</button></label>
-          <label className="text-[11px] font-medium text-slate-600">Góp ý tạo lại video<textarea value={videoSuggestion} onChange={(event) => setVideoSuggestion(event.target.value)} rows={2} placeholder="Ví dụ: nói chậm hơn, chuyển lượt thoại tự nhiên, không đổi bối cảnh…" className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs" /><button type="button" disabled={!videoSuggestion.trim() || genVideoPending || !videoReady} onClick={() => { onApplySuggestion("video", videoSuggestion); setVideoSuggestion(""); }} className="mt-1 rounded-lg border border-green-200 bg-green-50 px-2.5 py-1.5 text-[11px] font-semibold text-green-800 disabled:opacity-40">Lưu góp ý & tạo lại video</button></label>
+          <label className="text-[11px] font-medium text-slate-600">Góp ý tạo lại video<textarea value={videoSuggestion} onChange={(event) => setVideoSuggestion(event.target.value)} rows={2} placeholder="Ví dụ: nói chậm hơn, chuyển lượt thoại tự nhiên, không đổi bối cảnh…" className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs" /><button type="button" disabled={!videoSuggestion.trim() || genVideoPending || !canGenerateVideo} onClick={() => { onApplySuggestion("video", videoSuggestion); setVideoSuggestion(""); }} className="mt-1 rounded-lg border border-green-200 bg-green-50 px-2.5 py-1.5 text-[11px] font-semibold text-green-800 disabled:opacity-40">Lưu góp ý & tạo lại video</button></label>
         </div>
       </div>
       {previewOpen && scene.video_url && (

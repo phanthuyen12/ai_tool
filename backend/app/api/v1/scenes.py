@@ -46,7 +46,7 @@ from app.services.prompt_builder.builder import (
     compile_layers,
 )
 from app.services.serializers import serialize_scene
-from app.workers.tasks import run_scene_image_job, run_scene_video_job
+from app.workers.tasks import run_scene_image_enhance_job, run_scene_image_job, run_scene_video_job
 
 router = APIRouter(prefix="/scenes", tags=["scenes"])
 
@@ -61,7 +61,13 @@ def _get_owned_scene(db: Session, scene_id: str, owner_id: str) -> tuple[Scene, 
     return scene, project
 
 
-def _refresh_scene_prompts(db: Session, project: Project, scene: Scene, force_types: Optional[list[str]] = None) -> None:
+def _refresh_scene_prompts(
+    db: Session,
+    project: Project,
+    scene: Scene,
+    force_types: Optional[list[str]] = None,
+    has_previous_clip: Optional[bool] = None,
+) -> None:
     char = (
         db.get(Character, scene.character_id or project.default_character_id)
         if (scene.character_id or project.default_character_id)
@@ -117,6 +123,9 @@ def _refresh_scene_prompts(db: Session, project: Project, scene: Scene, force_ty
                 character=char,
                 char_rule=rule,
                 background=bg,
+                has_previous_clip=(
+                    scene.scene_index > 1 if has_previous_clip is None else has_previous_clip
+                ),
                 existing_layers=existing_layers,
                 locked_layers=locked,
             )
@@ -220,7 +229,11 @@ def update_scene(
     if payload.planned_duration_sec is not None:
         _reindex_script_scenes(db, scene.script_id)
 
-    _refresh_scene_prompts(db, project, scene)
+    # Prompt layers are reused for this scene's video; rebuild them with the
+    # previous-frame identity lock when the clip opens from the previous clip.
+    _refresh_scene_prompts(
+        db, project, scene, has_previous_clip=get_previous_scene_last_frame(db, scene)[0] is not None
+    )
     db.commit()
     db.refresh(scene)
     storage = MediaStorageService.from_db(db, owner_id=current_user.id)
@@ -450,6 +463,50 @@ def generate_scene_image(
     return _job_to_resp(job)
 
 
+@router.post("/{scene_id}/enhance-image", response_model=GenerationJobResponse, status_code=status.HTTP_202_ACCEPTED)
+def enhance_scene_image(
+    scene_id: str,
+    payload: GenerateSceneMediaRequest = GenerateSceneMediaRequest(),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Re-render the scene's opening still (same composition) at clean colors/sharpness.
+
+    Runs between the cut frame and the video, so clipped/dark last frames are restored
+    before the video model animates them.
+    """
+    scene, project = _get_owned_scene(db, scene_id, current_user.id)
+    if not get_active_scene_image_asset(db, scene.id) and not get_previous_scene_last_frame(db, scene)[0]:
+        raise HTTPException(
+            status_code=409,
+            detail="Cảnh này bắt đầu từ frame cuối của cảnh trước: hãy tạo video cảnh trước trước.",
+        )
+    try:
+        validate_master_gate_for_scene(db, project, scene)
+    except ContinuityGateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    model = (payload.model_override or project.image_model).strip()
+    job = GenerationJob(
+        owner_id=current_user.id,
+        project_id=project.id,
+        scene_id=scene.id,
+        job_type="scene_image_enhance",
+        provider_model=model,
+        status="queued",
+        progress_percent=0,
+        status_message=f"Queued image restore ({model})",
+        max_attempts=2,
+        idempotency_key=f"enh:{scene.id}:{uuid.uuid4().hex[:10]}",
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+
+    run_scene_image_enhance_job.send(job.id)
+    return _job_to_resp(job)
+
+
 @router.post("/{scene_id}/generate-video", response_model=GenerationJobResponse, status_code=status.HTTP_202_ACCEPTED)
 def generate_scene_video(
     scene_id: str,
@@ -478,7 +535,16 @@ def generate_scene_video(
             status_code=409,
             detail="Cảnh này bắt đầu từ frame cuối của cảnh trước: hãy tạo video cảnh trước trước (hoặc sinh ảnh riêng cho cảnh này).",
         )
-    if active_img and scene.approval_status != "approved" and not project.auto_approve_master:
+    # Scene 1 opens on its own Master Image and must be approved. Scenes 2+ open on
+    # the previous clip's final frame (continuity_frame), so a separate approval of
+    # their own still is not required.
+    is_master = scene.is_master_scene or scene.scene_index == 1
+    if is_master and active_img and scene.approval_status != "approved" and not project.auto_approve_master:
+        raise HTTPException(
+            status_code=409,
+            detail="Approve the Master Image before generating the first scene's video.",
+        )
+    if not is_master and not previous_frame and active_img and scene.approval_status != "approved" and not project.auto_approve_master:
         raise HTTPException(
             status_code=409,
             detail="Approve this scene's reference image before generating video.",

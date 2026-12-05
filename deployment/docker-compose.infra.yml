@@ -1,0 +1,64 @@
+services:
+  # Lớp hạ tầng cho PM2 (backend/frontend chạy trên host bằng
+  # deployment/pm2/ecosystem.config.cjs). Chỉ expose ra localhost, app trên host
+  # kết nối qua 127.0.0.1.
+  #
+  #   docker compose -f deployment/docker-compose.infra.yml up -d
+  postgres:
+    image: postgres:16-alpine
+    container_name: ai-studio-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ai_video_studio}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-ai_video_studio}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  redis:
+    image: redis:7-alpine
+    container_name: ai-studio-redis
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 160M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  # name cố định: deployment/docker-compose.yml dùng chung 2 volume này
+  # (deployment_postgres_data, deployment_redis_data) để dữ liệu không bị tách đôi.
+  postgres_data:
+    name: deployment_postgres_data
+  redis_data:
+    name: deployment_redis_data

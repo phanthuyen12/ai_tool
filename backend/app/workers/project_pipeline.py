@@ -10,12 +10,15 @@ from app.core.database import SessionLocal
 from app.core.events import publish_job_event
 from app.models.entities import GenerationJob, MediaAsset, Project, Render, Scene, Script
 from app.services.flow2api.model_fallback import plan_model_candidates
-from app.services.generation.continuity import approve_scene_image, get_active_scene_image_asset, get_active_scene_video_asset
+from app.services.generation.continuity import (
+    approve_scene_image,
+    get_active_scene_image_asset,
+    get_active_scene_video_asset,
+)
 from app.services.provider_config import get_effective_runtime_config
 from app.services.video_editor.composer import aspect_ratio_matches
 from app.workers.tasks import (
     run_project_render_job,
-    run_scene_image_enhance_job,
     run_scene_image_job,
     run_scene_video_job,
 )
@@ -224,33 +227,10 @@ def run_project_auto_production(parent_job_id: str) -> None:
                     approve_scene_image(db, scene)
                     db.commit()
 
-            with SessionLocal() as db:
-                scene = db.get(Scene, scene_id)
-                project = db.get(Project, scene.project_id)
-                has_own_image = get_active_scene_image_asset(db, scene.id) is not None
-            if not _set_parent_progress(parent_job_id, 5 + base_progress + int(0.2 * 86 / total_steps), f"Scene {idx + 1}/{len(scene_ids)}: restoring opening frame"):
-                return
-            if project.image_enhance_enabled and has_own_image:
-                # The opening still is usually the previous clip's last frame, cropped and
-                # darkened by re-encoding. Re-render it at full quality (same composition)
-                # before the video model animates it. Non-fatal: keep the original on failure.
-                enhance_job_id = _new_child_job(project, scene, "scene_image_enhance", project.image_model)
-                try:
-                    _run_child(enhance_job_id, run_scene_image_enhance_job, parent_job_id)
-                except RuntimeError as exc:
-                    if str(exc) == _CANCELLED:
-                        raise
-                    logger.warning(
-                        "Image restore failed for scene %s (%s); using the original frame",
-                        scene_id,
-                        exc,
-                    )
-                    with SessionLocal() as db:
-                        scene = db.get(Scene, scene_id)
-                        if scene and scene.status == "failed":
-                            scene.status = "draft"
-                            db.commit()
-
+            # Scenes 2+ open on the previous clip's EXACT final frame (cut from its video
+            # by the video job). That frame is the opening still: it is sent straight to the
+            # video model as image 1 without any enhance/restore pass - re-rendering it would
+            # re-stage the shot and break the seamless cut the user asked for.
             if not _set_parent_progress(parent_job_id, 5 + base_progress + int(0.5 * 86 / total_steps), f"Scene {idx + 1}/{len(scene_ids)}: generating video"):
                 return
             with SessionLocal() as db:

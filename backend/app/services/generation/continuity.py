@@ -134,6 +134,22 @@ def assemble_character_identity_media(db: Session, project: Project, scene: Scen
     return refs
 
 
+def _scene_background_media(
+    db: Session, project: Project, scene: Scene
+) -> tuple[Optional[MediaAsset], str]:
+    """The background image chosen for this scene (scene override, else project default)."""
+    bg_id = scene.background_id or project.default_background_id
+    if not bg_id:
+        return None, ""
+    background = db.get(Background, bg_id)
+    if not background or not background.media_asset_id:
+        return None, ""
+    media = db.get(MediaAsset, background.media_asset_id)
+    if not media:
+        return None, ""
+    return media, "background_reference"
+
+
 def get_previous_scene_last_frame_asset(db: Session, scene: Scene) -> Optional[SceneAsset]:
     """The previous scene's active continuity frame (same one video generation opens on)."""
     previous_scene = db.scalars(
@@ -158,7 +174,7 @@ def get_previous_scene_last_frame_asset(db: Session, scene: Scene) -> Optional[S
 
 
 def assemble_image_enhance_references(
-    db: Session, *, project: Project, scene: Scene
+    db: Session, *, project: Project, scene: Scene, current_scene_image: Optional[SceneAsset] = None
 ) -> list[tuple[str, str]]:
     """Ordered (media_id, label) refs to beautify a scene still without changing its layout.
 
@@ -167,6 +183,9 @@ def assemble_image_enhance_references(
     frame was placed first, so enhancement replaced the approved scene image with a
     re-render of the previous clip's last frame (visible image mismatch / overlap).
     Secondary anchors (character identity) follow behind image 1.
+
+    Callers that already know the exact source still (e.g. the pipeline's last frame)
+    can pass it as `current_scene_image` so the re-render opens on that precise frame.
     """
     refs: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -177,7 +196,7 @@ def assemble_image_enhance_references(
         refs.append((str(media_id), label))
         seen.add(str(media_id))
 
-    own = get_active_scene_image_asset(db, scene.id)
+    own = current_scene_image or get_active_scene_image_asset(db, scene.id)
     if own:
         add(own.media_asset_id, f"current_scene_{scene.scene_index:02d}")
     for media, label in assemble_character_identity_media(db, project, scene):
@@ -219,9 +238,11 @@ def assemble_video_continuity_references(
 
     Priority (image 1 must always be the approved scene image):
     1. The scene's own approved image (exact opening frame).
-    2. The approved Master image (environment, lighting, color, identity baseline).
-    3. The character portrait(s) - the only source of the person's identity.
-    4. The previous scene's approved image (spatial / color continuity).
+    2. The background reference (the set/room the user actually chose) - when present it
+       outranks the master image, otherwise scenes drift to the master's original room.
+    3. The approved Master image (environment, lighting, color, identity baseline).
+    4. The character portrait(s) - the only source of the person's identity.
+    5. The previous scene's approved image (spatial / color continuity).
 
     Sending master + character alongside the scene image is what keeps every scene
     consistent; for omni (which follows image 1 hardest) the previous clip's final frame
@@ -241,17 +262,21 @@ def assemble_video_continuity_references(
     # 1. Scene's own approved image (opening frame).
     add(current_scene_image.media_asset_id, f"current_scene_{scene.scene_index:02d}")
 
-    # 2. Approved Master image (environment / color / identity baseline).
+    # 2. The scene's chosen background reference (exact set the user picked).
+    background_media, background_label = _scene_background_media(db, project, scene)
+    add(background_media.id if background_media else None, background_label)
+
+    # 3. Approved Master image (environment / color / identity baseline).
     master_scene = get_master_scene(db, project.id, scene.script_id)
     if master_scene and master_scene.id != scene.id:
         master = get_active_scene_image_asset(db, master_scene.id)
         add(master.media_asset_id if master else None, "approved_master_identity_reference")
 
-    # 3. Character identity portrait(s) - primary source for who the person is.
+    # 4. Character identity portrait(s) - primary source for who the person is.
     for media, label in assemble_character_identity_media(db, project, scene):
         add(media.id, label)
 
-    # 4. Previous scene's approved image (spatial / color continuity).
+    # 5. Previous scene's approved image (spatial / color continuity).
     previous_scene = db.scalars(
         select(Scene)
         .where(
@@ -311,9 +336,9 @@ def assemble_continuity_references(
     """
     Spec VII.1-VII.3: Assemble ordered reference payloads (URL or resized base64 URI)
     and human-readable provenance summary IDs:
-    - Regenerating Scene N: [its own current image, then master/character/background]
-    - Scene 01 (no own image): [Character primary ref, Background ref, optional secondary angle ref]
-    - Scene N>1 (no own image): [Approved Master Image, Character primary ref, Previous Approved Scene Image or Background ref]
+    - Regenerating Scene N: [its own current image, master, background, character]
+    - Scene 01 (no own image): [Master gate skipped, background ref, character ref, optional secondary angle]
+    - Scene N>1 (no own image): [Approved Master Image, Background ref, Character primary ref, Previous Approved Scene Image]
     """
     refs: list[str] = []
     summary: list[str] = []
@@ -330,7 +355,6 @@ def assemble_continuity_references(
         summary.append(f"{label}:{asset.id}")
 
     char_id = scene.character_id or project.default_character_id
-    bg_id = scene.background_id or project.default_background_id
     conv_char_ids = [
         str(cid).strip()
         for cid in ((project.timeline_config_json or {}).get("conversation_character_ids") or [])
@@ -348,6 +372,13 @@ def assemble_continuity_references(
         master_asset = validate_master_gate_for_scene(db, project, scene)
         if master_asset:
             _append_media(master_asset.media_asset_id, "master_image")
+
+    # The chosen background reference is the exact set for this scene: always send it
+    # before the portrait anchors so the model rebuilds this room instead of the
+    # master's original room or the portrait's plain backdrop.
+    background_media, background_label = _scene_background_media(db, project, scene)
+    if background_media:
+        _append_media(background_media.id, background_label)
 
     if len(conv_char_ids) >= 2:
         for idx, cid in enumerate(conv_char_ids, start=1):
@@ -369,11 +400,6 @@ def assemble_continuity_references(
             ).first()
             if extra_ref:
                 _append_media(extra_ref.media_asset_id, f"character_{extra_ref.angle_label}")
-
-    if bg_id:
-        background = db.get(Background, bg_id)
-        if background and background.media_asset_id:
-            _append_media(background.media_asset_id, "background")
 
     if not scene.is_master_scene and scene.scene_index > 1:
         prev_scene = db.scalars(

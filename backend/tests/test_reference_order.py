@@ -54,6 +54,7 @@ def _scene():
         script_id = "script-1"
         is_master_scene = False
         character_id = None
+        background_id = None
 
     return S()
 
@@ -156,8 +157,9 @@ def test_video_anchors_put_previous_frame_first_then_scene(monkeypatch):
     )
     ids = [media.id for media, _ in refs]
 
-    # Image 1 = previous clip's last frame, image 2 = this scene's approved image.
+    # Image 1 = previous clip's exact last frame. The scene's own still is NOT sent when a
+    # previous frame exists (the opening frame IS the reference), so the clip cannot drift.
     assert ids[0] == prev
-    assert ids[1] == own
+    assert own not in ids
     assert master in ids
     assert len(ids) <= 4

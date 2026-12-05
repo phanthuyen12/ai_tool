@@ -59,8 +59,21 @@ if command -v brew >/dev/null 2>&1; then
 fi
 
 cd "$ROOT_DIR/backend"
+
+# Prefer the project's virtualenv (works even when `uv` isn't installed on the host).
+if [ -x "$ROOT_DIR/backend/.venv/bin/python" ]; then
+  RUN_PY="$ROOT_DIR/backend/.venv/bin/python"
+  RUN_BIN="$ROOT_DIR/backend/.venv/bin"
+elif command -v uv >/dev/null 2>&1; then
+  RUN_PY="uv run python"
+  RUN_BIN="uv run"
+else
+  RUN_PY="python3"
+  RUN_BIN=""
+fi
+
 echo "[1/4] Applying database migrations..."
-uv run alembic upgrade head
+$RUN_BIN/alembic upgrade head
 
 echo "[2/4] Running system health check..."
 "$ROOT_DIR/studio" doctor
@@ -69,7 +82,7 @@ if [ -f "$PID_DIR/api.pid" ] && kill -0 "$(cat "$PID_DIR/api.pid")" 2>/dev/null;
   echo "[3/4] FastAPI server already running (PID $(cat "$PID_DIR/api.pid"))."
 else
   echo "[3/4] Starting FastAPI server on http://127.0.0.1:8010 ..."
-  nohup uv run uvicorn app.main:app --host 127.0.0.1 --port 8010 >"$LOG_DIR/api.log" 2>&1 &
+  nohup $RUN_BIN/uvicorn app.main:app --host 127.0.0.1 --port 8010 >"$LOG_DIR/api.log" 2>&1 &
   echo $! >"$PID_DIR/api.pid"
 fi
 
@@ -77,7 +90,7 @@ if [ -f "$PID_DIR/worker.pid" ] && kill -0 "$(cat "$PID_DIR/worker.pid")" 2>/dev
   echo "[4/4] Dramatiq worker already running (PID $(cat "$PID_DIR/worker.pid"))."
 else
   echo "[4/4] Starting Dramatiq worker (--processes 1 --threads 2)..."
-  nohup uv run dramatiq app.workers.tasks app.workers.project_pipeline --processes 1 --threads 2 >"$LOG_DIR/worker.log" 2>&1 &
+  nohup $RUN_BIN/dramatiq app.workers.tasks app.workers.project_pipeline --processes 1 --threads 2 >"$LOG_DIR/worker.log" 2>&1 &
   echo $! >"$PID_DIR/worker.pid"
 fi
 
