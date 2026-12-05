@@ -128,7 +128,7 @@ def create_project(
     script_mode = payload.script_mode or "ai_presenter"
     _validate_video_model(_model_for_aspect(payload.video_model.strip(), payload.aspect_ratio), payload.aspect_ratio)
     voice_description = (payload.voice_description or runtime.default_voice_description).strip()
-    timeline_cfg: dict = {"voice_description": voice_description}
+    timeline_cfg: dict = {"voice_description": voice_description, "camera_style": payload.camera_style}
     conv_ids = [cid.strip() for cid in (payload.conversation_character_ids or []) if cid and cid.strip()]
     default_char_id = payload.default_character_id
     if conv_ids:

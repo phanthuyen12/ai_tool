@@ -644,6 +644,7 @@ def generate_script_draft(
     script_mode: str = "ai_presenter",
     conversation_participants: Optional[list[str]] = None,
     production_rules: str = "",
+    camera_direction: str = "",
 ) -> GeneratedScriptDraft:
     """Generate a structured multi-scene script using configured LLM provider or template fallback."""
     participants = [p.strip() for p in (conversation_participants or []) if p.strip()][:3]
@@ -680,7 +681,9 @@ def generate_script_draft(
             prompt += "\nKOC review structure: open with the customer problem, demonstrate the supplied product in use, explain a concrete benefit or limitation, then close with a clear next step. Do not invent specs, claims, or personal testimonials."
         elif "[CEO_EXPLAINER]" in production_rules:
             prompt += "\nCEO explainer structure: state the problem, explain the solution in plain language, use evidence or examples only from the brief, then close with a concrete next step."
-        if any(tag in production_rules for tag in ("[KOC_REVIEW]", "[CEO_EXPLAINER]", "[MULTI_CHAR_DIALOGUE]")):
+        if camera_direction:
+            prompt += f"\nSelected camera style overrides earlier camera directions. Stage actions to suit it: {camera_direction}"
+        elif any(tag in production_rules for tag in ("[KOC_REVIEW]", "[CEO_EXPLAINER]", "[MULTI_CHAR_DIALOGUE]")):
             prompt += "\nStage all scenes on one set in a fixed eye-level medium-wide shot. Keep each person and relevant props visible. No cutaways, closeups, or camera movements; vary the action within the fixed frame."
 
     try:

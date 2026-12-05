@@ -32,6 +32,7 @@ from app.services.ai_script.scene_planner import (
 )
 from app.services.media_storage.manager import MediaStorageService
 from app.services.prompt_builder.builder import (
+    camera_style_direction,
     build_image_prompt_layers,
     build_video_prompt_layers,
 )
@@ -174,6 +175,7 @@ def generate_script(
         script_mode=project.script_mode,
         conversation_participants=conv_participants if len(conv_participants) >= 2 else None,
         production_rules=project.global_rules,
+        camera_direction=camera_style_direction(project),
     )
 
     # Versioning & locked-scene preservation (Spec V.4)

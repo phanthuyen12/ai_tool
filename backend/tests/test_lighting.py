@@ -114,6 +114,16 @@ def test_steady_clip_is_not_touched(tmp_path):
     assert drift.trusted and not drift.drifting
 
 
+def test_steady_but_dark_clip_is_corrected_from_start(tmp_path):
+    master = tmp_path / "master.png"
+    dark = tmp_path / "dark.png"
+    _scene_image(master, wall_gray=140)
+    _scene_image(dark, wall_gray=104)
+    result = measure_clip_lighting([dark] * 5, measure_lighting(master).luma)
+    assert result.trusted and result.drifting
+    assert all(gain > 1.0 for gain in result.gains)
+
+
 def test_seeded_source_that_already_matches_master_is_left_alone(tmp_path):
     """A frame that already matches the Master (e.g. the previous clip's real last
     frame) must be skipped, not brightened - this is what keeps the cut seamless."""

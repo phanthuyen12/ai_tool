@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, EmailStr, Field
 
@@ -192,6 +192,7 @@ class CharacterScheduleSlot(BaseModel):
 
 
 class ProjectCreate(BaseModel):
+    camera_style: Literal["auto", "front_fixed", "handheld_selfie"] = "auto"
     name: str = Field(min_length=1, max_length=255)
     topic_category: str = "education"
     topic: str = Field(min_length=1, max_length=5000)

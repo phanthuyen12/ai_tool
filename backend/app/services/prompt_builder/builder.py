@@ -173,16 +173,35 @@ def _resolve_conversation_participants(project: Project, dialogue_speakers: list
     return []
 
 
+def camera_style_direction(project: Project) -> str:
+    style = (project.timeline_config_json or {}).get("camera_style")
+    if style == "handheld_selfie":
+        return (
+            "Front-facing handheld selfie POV at arm's length, looking into the lens. The recording phone is off-screen. "
+            "One hand supports the camera; demonstrate products with the free hand. Allow only subtle, smooth hand sway "
+            "during motion; keep the face and product sharp and comfortably in frame. No tripod lock, strong shake, "
+            "snap reframing, zoom, or third-person view."
+        )
+    if style == "front_fixed":
+        return (
+            "Front-facing fixed camera on a table stand or tripod, eye-level medium-wide. Frame the face, both hands "
+            "and the work surface with room for the scripted action. Match the approved master lens, height and framing. "
+            "The camera does not follow the subject. No pans, zooms, or angle changes."
+        )
+    return ""
+
+
 def _studio_camera(project: Project, participants: list[str]) -> str:
     rules = project.global_rules or ""
-    if not participants and not any(tag in rules for tag in ("[KOC_REVIEW]", "[CEO_EXPLAINER]", "[DEEP_WORK_MODE]")):
+    explicit = camera_style_direction(project)
+    if not explicit and not participants and not any(tag in rules for tag in ("[KOC_REVIEW]", "[CEO_EXPLAINER]", "[DEEP_WORK_MODE]")):
         return ""
     seating = f"Keep left-to-right seating in this order: {', '.join(participants)}. " if participants else ""
-    return (
+    return (explicit or (
         "Fixed eye-level medium-wide tripod shot. Keep all subjects and relevant props in frame with safe margins. "
         "Match the approved master camera axis, lens, camera height and subject scale. "
-        "No cuts, pans, zoom, reframing or angle changes. " + seating
-    )
+        "No cuts, pans, zoom, reframing or angle changes."
+    )) + (f" {seating.strip()}" if seating else "")
 
 
 def build_image_prompt_layers(
@@ -476,8 +495,8 @@ def build_video_prompt_layers(
         action_performance_clause += (
             " Start from the opening pose and prop state. If directed, the same person may stand, turn, "
             "walk out and back in, reach, or handle props specified in the action. Carry forward their last position "
-            "and state (for example, a closed box stays closed until opened). Keep the camera locked even while "
-            "the person moves. Preserve face, hair, clothing, lighting, and all set elements not touched by the action."
+            "and state (for example, a closed box stays closed until opened). Follow the selected camera direction "
+            "as the person moves. Preserve face, hair, clothing, lighting, and all set elements not touched by the action."
         )
 
     generated = {

@@ -60,6 +60,7 @@ from app.services.prompt_builder.builder import (
     adjust_video_prompt_for_audio_filter_retry,
     build_image_prompt_layers,
     build_video_prompt_layers,
+    camera_style_direction,
     is_empty_opening,
 )
 from app.services.provider_config import get_effective_runtime_config
@@ -622,11 +623,23 @@ def build_video_reference_anchors(
                 master_media = db.get(MediaAsset, master_rel.media_asset_id)
                 if master_media is not None:
                     rest = rest + [(master_media, "approved_master_identity_reference")]
+    # These modes animate one already-composed set. A raw background reference is
+    # a competing layout (different desk, monitor or props), not a staging input.
+    fixed_set = _uses_fixed_video_set(project)
+    if fixed_set and opening:
+        rest = [item for item in rest if item[1] != "background_reference"]
     anchors = opening + rest
     anchors = ensure_character_identity_reference(
         db, project=project, scene=scene, references=anchors
     )
     return anchors[:4]
+
+
+def _uses_fixed_video_set(project: Project) -> bool:
+    style = (project.timeline_config_json or {}).get("camera_style")
+    return style == "front_fixed" or (
+        style != "handheld_selfie" and "[DEEP_WORK_MODE]" in (project.global_rules or "")
+    )
 
 
 def _sample_clip_frames(video_path: Path, out_dir: Path, count: int = 12) -> list[Path]:
@@ -665,9 +678,9 @@ def _correct_clip_exposure_drift(
     Fixes the *second* source of the "later scenes get darker" bug: the video model
     itself darkens/brightens across a clip. We sample the background anchor against the
     approved Master; if the clip drifts we re-encode it with a smooth, segment-wise
-    exposure ramp (the first segment keeps the clip's own level so the cut from the
-    previous clip is preserved). Returns a metadata dict for logs/storage; writes
-    nothing if the clip is steady.
+    exposure correction. A clip that starts off-master is corrected from the
+    first segment so an inherited exposure error does not propagate. Returns a
+    metadata dict for logs/storage; writes nothing if the clip matches the master.
     """
     meta: dict = {"clip_exposure_checked": True}
     if master_path is None:
@@ -927,8 +940,21 @@ def run_scene_video_job(job_id: str) -> None:
         base_prompt = base_prompt.replace(VIDEO_PROP_CONTINUITY, "").rstrip() + (
             f"\n\n{VIDEO_PROP_CONTINUITY} "
             "This rule overrides earlier generic bans on moving or introducing scripted props. "
-            "Keep the cast, wardrobe, set, lighting and camera angle in one uninterrupted shot."
+            "Keep the cast, wardrobe, set and lighting in one uninterrupted shot."
         )
+        camera_direction = camera_style_direction(project)
+        if _uses_fixed_video_set(project):
+            base_prompt += (
+                "\n\nFIXED SET GEOMETRY: Use image 1 for the exact camera, desk edges, monitor count, monitor "
+                "shape, placement and screen content, keyboard, door and all untouched objects. Keep their screen "
+                "positions and sizes stable throughout, even when the character leaves. No alternate angle, set "
+                "redesign, additional screens or desk accessories. An explicitly handled prop or chair can move "
+                "only along the visible scripted action. Other references do not supply layout or objects."
+            )
+        if camera_direction:
+            base_prompt += f"\n\nSELECTED CAMERA STYLE (overrides earlier conflicting camera instructions): {camera_direction}"
+        else:
+            base_prompt += " Preserve the camera angle."
         keep_dialogue = (
             "[DEEP_WORK_MODE]" not in (project.global_rules or "")
             and project.voice_mode == "ai_generated"
@@ -1716,7 +1742,7 @@ def run_project_render_job(job_id: str) -> None:
                 output_thumb_path=out_thumb,
                 aspect_ratio=project.aspect_ratio,
                 export_quality=project.export_quality,
-                preserve_framing=bool((project.timeline_config_json or {}).get("conversation_mode")) or any(
+                preserve_framing=bool(camera_style_direction(project) or (project.timeline_config_json or {}).get("conversation_mode")) or any(
                     tag in (project.global_rules or "") for tag in ("[KOC_REVIEW]", "[CEO_EXPLAINER]", "[MULTI_CHAR_DIALOGUE]", "[DEEP_WORK_MODE]")
                 ),
                 voice_muted=bool(cfg.get("voice_muted", False)),

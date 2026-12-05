@@ -17,6 +17,7 @@ export default function ProjectsPage() {
   const [topic, setTopic] = useState("");
   const [language, setLanguage] = useState("vi-VN");
   const [scriptMode, setScriptMode] = useState<"ai_presenter" | "literal">("ai_presenter");
+  const [cameraStyle, setCameraStyle] = useState("auto");
   const [videoStyleMode, setVideoStyleMode] = useState<"presenter" | "deep_work" | "multi_conversation" | "koc_review" | "ceo_explainer">("koc_review");
   const professional = videoStyleMode === "koc_review" || videoStyleMode === "ceo_explainer" || videoStyleMode === "multi_conversation";
   const [conversationCharIds, setConversationCharIds] = useState<string[]>([]);
@@ -124,6 +125,7 @@ export default function ProjectsPage() {
                 : videoStyleMode === "koc_review" ? "[KOC_REVIEW]"
                   : videoStyleMode === "ceo_explainer" ? "[CEO_EXPLAINER]" : undefined,
           script_mode: scriptMode,
+          camera_style: cameraStyle,
           voice_description: voiceDescription,
           goal_description: goalDescription.trim(),
           target_duration_seconds: durationSec,
@@ -226,8 +228,15 @@ export default function ProjectsPage() {
               <option value="multi_conversation">2–3 nhân vật ngồi nói chuyện (Đối thoại / Podcast)</option>
             </select>
              {videoStyleMode === "deep_work" && <p className="mt-1 text-xs text-slate-500">Không thoại. Ghi hành động và thời điểm đạo cụ mới xuất hiện ngay trong kịch bản, ví dụ: “Cảnh 6 (40–48 giây): Quay lại phòng, hai tay bưng hộp pizza đang đóng.”</p>}
-             {professional && <p className="text-xs text-slate-500">Khung hình rộng cố định, giữ bố cục theo ảnh Master. Dùng 16:9 nếu cần nhiều không gian cho khách mời hoặc sản phẩm.</p>}
-             {videoStyleMode === "deep_work" && <p className="text-xs text-slate-500">Nhân vật có thể đứng dậy, di chuyển hoặc dùng đạo cụ trong cùng bối cảnh. Góc máy cố định theo ảnh Master.</p>}
+             {professional && <p className="text-xs text-slate-500">Dùng 16:9 nếu cần nhiều không gian cho khách mời hoặc sản phẩm.</p>}
+             <label htmlFor="project-camera-style" className="mt-2 block text-xs text-slate-600">Kiểu quay</label>
+             <select id="project-camera-style" value={cameraStyle} onChange={(event) => setCameraStyle(event.target.value)} className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm">
+               <option value="auto">Theo dạng video</option>
+               <option value="handheld_selfie">Cầm cam selfie / vlog</option>
+               <option value="front_fixed">Đặt cam trước mặt / tripod</option>
+             </select>
+             {cameraStyle === "handheld_selfie" && <p className="text-xs text-slate-500">Gợi ý 9:16; máy chuyển động nhẹ theo tay cầm. Demo bằng tay còn lại.</p>}
+             {cameraStyle === "front_fixed" && <p className="text-xs text-slate-500">Gợi ý 16:9 cho demo hai tay, mở hộp hoặc cảnh thấy cả bàn và cửa.</p>}
              {videoStyleMode === "multi_conversation" && (
               <div className="mt-2 rounded-xl border border-green-200 bg-green-50/50 p-3 space-y-2">
                 <div className="flex items-center justify-between text-xs">

@@ -277,8 +277,8 @@ def measure_clip_lighting(
 
     ``frame_paths`` must be ordered in time. Returns per-sample gains (in linear light)
     that pull a drifting clip back to ``master_luma`` while keeping the FIRST sample at
-    its own level (so the clip still matches the previous clip at the cut). If the clip
-    is steady - or a frame is not a trusted anchor - it is left untouched.
+    its own level when it already matches the master. A consistently offset clip
+    is corrected from the start; untrusted anchors are left untouched.
     """
     stats = [measure_lighting(p) for p in frame_paths]
     if not frame_paths or any(s is None for s in stats):
@@ -300,7 +300,8 @@ def measure_clip_lighting(
         smoothed.append(sum(lums[lo:hi]) / (hi - lo))
 
     drift = smoothed[0] - smoothed[-1]  # positive => getting darker
-    if abs(drift) < max_drift:
+    baseline_offset = abs(smoothed[0] - master_luma) >= max_drift
+    if abs(drift) < max_drift and not baseline_offset:
         return ClipExposureDrift(
             True, f"steady (start={smoothed[0]:.3f} end={smoothed[-1]:.3f})",
             start_luma=smoothed[0], end_luma=smoothed[-1], samples=smoothed, drifting=False,
@@ -314,7 +315,7 @@ def measure_clip_lighting(
     for i, l in enumerate(smoothed):
         # Target luma ramps from the clip's own first frame to the master so the cut from
         # the previous clip is preserved; drift is undone over the clip length.
-        target = smoothed[0] + (ref - smoothed[0]) * (i / (n - 1))
+        target = ref if baseline_offset else smoothed[0] + (ref - smoothed[0]) * (i / (n - 1))
         tgt_lin = _srgb_to_linear(max(target, 1e-4))
         src_lin = _srgb_to_linear(max(l, 1e-4))
         g = tgt_lin / src_lin
@@ -324,4 +325,3 @@ def measure_clip_lighting(
         f"drift={drift:+.3f} start={smoothed[0]:.3f} end={smoothed[-1]:.3f} master={ref:.3f}",
         start_luma=smoothed[0], end_luma=smoothed[-1], samples=smoothed, drifting=True, gains=gains,
     )
-
