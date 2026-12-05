@@ -56,6 +56,7 @@ from app.services.generation.lighting import (
 from app.services.media_storage.base import TempWorkspaceManager, cleanup_stale_temp_dirs, get_disk_status
 from app.services.media_storage.manager import MediaStorageService
 from app.services.prompt_builder.builder import (
+    VIDEO_PROP_CONTINUITY,
     adjust_video_prompt_for_audio_filter_retry,
     build_image_prompt_layers,
     build_video_prompt_layers,
@@ -922,14 +923,11 @@ def run_scene_video_job(job_id: str) -> None:
                 "never change their face, hair, or outfit during the clip."
                 f"{empty_opening_clause}"
             )
-        base_prompt = (
-            f"{base_prompt.rstrip()}\n\n"
-            "STRICT VISUAL LOCK: Reproduce only the people, objects, set, and visual elements already present in the supplied opening reference. "
-            "Do not invent, add, remove, replace, decorate, or transform anything: no extra props, products, charts, screens, signs, text, logos, furniture, "
-            "people, animals, graphics, particles, or effects. Keep the same presenter, face, clothing, exact room layout, object positions, colors, exposure, "
-            "lighting, framing, and camera angle for the entire clip. One uninterrupted shot; no cuts, transitions, zooms, pans, or reframing. "
-            "Animate only the explicitly requested action and the exact dialogue for this scene. If an action would require adding a new object or element, "
-            "omit that action and preserve the reference image."
+        # Saved or manually locked prompts may predate the current continuity layer.
+        base_prompt = base_prompt.replace(VIDEO_PROP_CONTINUITY, "").rstrip() + (
+            f"\n\n{VIDEO_PROP_CONTINUITY} "
+            "This rule overrides earlier generic bans on moving or introducing scripted props. "
+            "Keep the cast, wardrobe, set, lighting and camera angle in one uninterrupted shot."
         )
         keep_dialogue = (
             "[DEEP_WORK_MODE]" not in (project.global_rules or "")

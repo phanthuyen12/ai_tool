@@ -305,6 +305,16 @@ def build_image_prompt_layers(
     return final_layers, compile_layers(final_layers)
 
 
+VIDEO_PROP_CONTINUITY = (
+    "PROP CONTINUITY: Use image 1 as the opening inventory and layout, including objects carried over from the "
+    "previous clip. Keep each untouched desk item in the same spot, orientation and condition. When a hand, "
+    "body or lid blocks an item, it remains physically present and is revealed in the same state once uncovered. "
+    "Only change an object's position or state through the scripted action. Show the full physical path when "
+    "an object is carried in, placed, opened, or taken away. Preserve its resulting state through the final "
+    "frame; do not reset to the master image. No flickering, disappearing, duplication, or unmentioned props."
+)
+
+
 def build_video_prompt_layers(
     *,
     scene: Scene,
@@ -341,7 +351,9 @@ def build_video_prompt_layers(
             "Follow the scene's physical action description exactly and perform every described action in order; "
             "silence does not mean stillness. Show clear, natural body movement and facial reactions, and do not "
             "remain seated motionless or substitute generic typing/focused-work behavior unless the scene explicitly asks for it. "
-            "Use only objects already visible in the reference; do not invent new props or actions."
+            "Use the established props and any new prop explicitly introduced by this scene. A new prop must first "
+            "appear through the stated action (for example, carried in through the door), not pop into the opening frame. "
+            "Do not invent any unmentioned props or actions."
         )
     elif project.voice_mode == "ai_generated" and clean_dialogue:
         if is_multi_person_dialogue:
@@ -463,7 +475,8 @@ def build_video_prompt_layers(
     if deep_work_mode:
         action_performance_clause += (
             " Start from the opening pose and prop state. If directed, the same person may stand, turn, "
-            "walk within the set, reach, or pick up and put down existing objects. Keep the camera locked even while "
+            "walk out and back in, reach, or handle props specified in the action. Carry forward their last position "
+            "and state (for example, a closed box stays closed until opened). Keep the camera locked even while "
             "the person moves. Preserve face, hair, clothing, lighting, and all set elements not touched by the action."
         )
 
@@ -482,7 +495,7 @@ def build_video_prompt_layers(
         "scene_description": (
             f"Action ({scene.planned_duration_sec:.1f}s): "
             f"{scene.character_action or 'Quiet focused work at the existing workstation.'} "
-            "Perform this specified action sequence; do not introduce new props or replace it with generic activity."
+             "Perform the specified action sequence with only the props it calls for; do not substitute generic activity."
             + motion_stability_clause
             + action_performance_clause
             if deep_work_mode
@@ -490,7 +503,7 @@ def build_video_prompt_layers(
             + motion_stability_clause
             + action_performance_clause
         ),
-        "continuity_instructions": continuity_text,
+        "continuity_instructions": f"{continuity_text}\n{VIDEO_PROP_CONTINUITY}",
         "dialogue": dialogue_layer,
         "camera_instructions": cam_text,
         "negative_constraints": "Constraints: " + ", ".join(neg_parts) + ".",

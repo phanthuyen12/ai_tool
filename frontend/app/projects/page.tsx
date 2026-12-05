@@ -225,7 +225,7 @@ export default function ProjectsPage() {
               <option value="deep_work">Deep work — im lặng tập trung làm việc</option>
               <option value="multi_conversation">2–3 nhân vật ngồi nói chuyện (Đối thoại / Podcast)</option>
             </select>
-            {videoStyleMode === "deep_work" && <p className="mt-1 text-xs text-slate-500">Nhân vật làm việc yên lặng, thỉnh thoảng đổi nét mặt nhẹ rồi tập trung lại; không thoại, không thêm đạo cụ.</p>}
+             {videoStyleMode === "deep_work" && <p className="mt-1 text-xs text-slate-500">Không thoại. Ghi hành động và thời điểm đạo cụ mới xuất hiện ngay trong kịch bản, ví dụ: “Cảnh 6 (40–48 giây): Quay lại phòng, hai tay bưng hộp pizza đang đóng.”</p>}
              {professional && <p className="text-xs text-slate-500">Khung hình rộng cố định, giữ bố cục theo ảnh Master. Dùng 16:9 nếu cần nhiều không gian cho khách mời hoặc sản phẩm.</p>}
              {videoStyleMode === "deep_work" && <p className="text-xs text-slate-500">Nhân vật có thể đứng dậy, di chuyển hoặc dùng đạo cụ trong cùng bối cảnh. Góc máy cố định theo ảnh Master.</p>}
              {videoStyleMode === "multi_conversation" && (

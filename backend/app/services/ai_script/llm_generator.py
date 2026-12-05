@@ -301,13 +301,16 @@ def _literal_fallback_script(
     )
 
 
+_ACTION_TIMECODE = re.compile(
+    r"(?<!\w)(?:(?:cảnh|scene)\s+\d+\s*)?\(?\s*"
+    r"(\d{1,3})\s*[-–—]\s*(\d{1,3})\s*(?:giây|seconds?|secs?|s)\s*\)?\s*:",
+    flags=re.IGNORECASE,
+)
+
+
 def _extract_timecoded_action_beats(text: str) -> list[tuple[float, float, str]]:
     """Extract timestamped action directions such as `10-20 giây: ...` from literal prompts."""
-    marker = re.compile(
-        r"(?<!\d)(\d{1,3})\s*[-–]\s*(\d{1,3})\s*(?:giây|seconds?|secs?|s)\s*:",
-        flags=re.IGNORECASE,
-    )
-    matches = list(marker.finditer(text or ""))
+    matches = list(_ACTION_TIMECODE.finditer(text or ""))
     post_action_rules = _extract_post_action_visual_rules(text, matches)
     action_text_end = post_action_rules[0] if post_action_rules else len(text or "")
     beats: list[tuple[float, float, str]] = []
@@ -325,11 +328,7 @@ def _extract_timecoded_action_beats(text: str) -> list[tuple[float, float, str]]
 
 def _extract_global_visual_rules(text: str) -> str:
     """Collect prompt context before the timeline and global constraints after it."""
-    marker = re.compile(
-        r"(?<!\d)(\d{1,3})\s*[-–]\s*(\d{1,3})\s*(?:giây|seconds?|secs?|s)\s*:",
-        flags=re.IGNORECASE,
-    )
-    matches = list(marker.finditer(text or ""))
+    matches = list(_ACTION_TIMECODE.finditer(text or ""))
     if not matches:
         return ""
     preamble = (text or "")[:matches[0].start()].strip(" .;,-")
