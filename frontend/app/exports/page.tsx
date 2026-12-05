@@ -82,16 +82,16 @@ export default function ExportsAndJobsPage() {
                 key={r.id}
                 className="rounded-2xl border border-slate-200 bg-white overflow-hidden flex flex-col justify-between shadow-sm"
               >
-                <div className="bg-black aspect-[9/16] max-h-80 flex items-center justify-center">
+                <div className="bg-black flex min-h-24 justify-center">
                   {r.mp4_url ? (
                     <video
                       src={r.mp4_url}
                       controls
                       preload="metadata"
-                      className="w-full h-full object-contain"
+                      className="block h-auto w-auto max-h-80 max-w-full"
                     />
                   ) : (
-                    <span className="text-xs text-slate-400 uppercase font-mono">{r.status}</span>
+                    <span className="self-center text-xs text-slate-400 uppercase font-mono">{r.status}</span>
                   )}
                 </div>
                 <div className="p-4 space-y-3">

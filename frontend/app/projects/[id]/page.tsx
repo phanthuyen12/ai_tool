@@ -415,11 +415,11 @@ export default function ProjectStudioPage() {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {(rendersQuery.data || []).map((r) => (
               <div key={r.id} className="rounded-xl border border-slate-200 bg-slate-50 overflow-hidden">
-                <div className="bg-black aspect-[9/16] max-h-64 flex items-center justify-center">
+                <div className="bg-black flex min-h-24 justify-center">
                   {r.mp4_url ? (
-                    <video src={r.mp4_url} controls preload="metadata" className="w-full h-full object-contain" />
+                    <video src={r.mp4_url} controls preload="metadata" className="block h-auto w-auto max-h-80 max-w-full" />
                   ) : (
-                    <span className="text-xs text-slate-400 uppercase font-mono">{r.status}</span>
+                    <span className="self-center text-xs text-slate-400 uppercase font-mono">{r.status}</span>
                   )}
                 </div>
                 <div className="p-3 space-y-2">
