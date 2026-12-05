@@ -56,12 +56,10 @@ from app.services.generation.lighting import (
 from app.services.media_storage.base import TempWorkspaceManager, cleanup_stale_temp_dirs, get_disk_status
 from app.services.media_storage.manager import MediaStorageService
 from app.services.prompt_builder.builder import (
-    VIDEO_PROP_CONTINUITY,
     adjust_video_prompt_for_audio_filter_retry,
     build_image_prompt_layers,
     build_video_prompt_layers,
     camera_style_direction,
-    is_empty_opening,
 )
 from app.services.provider_config import get_effective_runtime_config
 from app.services.video_editor.composer import (
@@ -642,6 +640,26 @@ def _uses_fixed_video_set(project: Project) -> bool:
     )
 
 
+def _build_render_video_prompt(project: Project, scene: Scene, has_character_ref: bool, keep_dialogue: bool) -> str:
+    parts = [
+        "Start from image 1. Continue its pose, layout, lighting and object positions in one continuous shot.",
+        "Keep the same cast and wardrobe. Leave untouched objects in place; reuse existing objects and show any scripted changes through visible contact or movement.",
+        camera_style_direction(project) or (
+            "Fixed camera. Keep the opening framing." if _uses_fixed_video_set(project)
+            else (scene.camera_motion or "Keep the opening framing.")
+        ),
+    ]
+    if has_character_ref:
+        parts.append("Use character references for identity only; do not import their backgrounds or add people.")
+    if scene.character_action:
+        parts.append(f"Action: {scene.character_action.strip()}")
+    if keep_dialogue:
+        parts.append(f"Speak only these lines in {project.language}, with lip sync for the active speaker:\n{scene.dialogue.strip()}")
+    else:
+        parts.append("Natural action sounds only. No speech or music.")
+    return "\n\n".join(parts)
+
+
 def _sample_clip_frames(video_path: Path, out_dir: Path, count: int = 12) -> list[Path]:
     """Extract ``count`` evenly spaced frames (time-ordered) for lighting analysis."""
     probe = subprocess.run(
@@ -851,117 +869,12 @@ def run_scene_video_job(job_id: str) -> None:
             label.startswith("character_") or label.startswith("conversation_char_")
             for _, label in continuity_refs
         )
-        base_prompt = _resolve_scene_prompt_text(db, project, scene, "video")
-        if previous_frame_media:
-            # image 1 = the previous clip's last frame (cut from its video) so this clip
-            # continues seamlessly. The scene's own still is intentionally NOT sent here:
-            # the opening frame IS the reference and must stay pixel-consistent with it.
-            # Master + character follow as identity / environment / color anchors.
-            character_ref_clause = (
-                "The supplied character reference image is the ONLY source for who the character is. "
-                "Whenever the character is visible - including walking into frame or reappearing after being "
-                "out of shot - render exactly that person from the character reference, never the person who "
-                "happens to be in image 1 and never a new invented face. "
-                if has_character_ref
-                else ""
-            )
-            scene_clause = (
-                "Continue the action of this scene naturally from image 1's exact pose, position and framing. "
-            )
-            empty_opening_clause = (
-                " EMPTY OPENING FRAME: image 1 shows no person, which is expected. Do not cast anyone from the "
-                "background, reflections, background subjects, or props, and do not invent a stranger. The ONE "
-                "character from the character reference image (identical face, hair, skin tone, body build, and "
-                "clothing, matching the approved master) enters the frame naturally and continues the action. If "
-                "the action keeps the character out of frame, keep the frame free of people - never substitute a "
-                "stand-in."
-                if has_character_ref and is_empty_opening(scene.character_action)
-                else ""
-            )
-            base_prompt = (
-                f"{base_prompt.rstrip()}\n\n"
-                "SEAMLESS CONTINUATION LOCK: image 1 is the EXACT final frame of the previous clip and MUST be the "
-                "first frame of this clip - start precisely from that composition, framing, lighting, colors, pose "
-                "and object positions so the two clips join with no visible cut, jump, or shift. It is only a "
-                "spatial / lighting / clothing anchor, not a portrait of a new person. "
-                f"{scene_clause}"
-                "The remaining images are appearance, identity and color anchors only (approved master = same "
-                "room/lighting/color grading, character = same person); do NOT cut to them, blend them into the "
-                "opening frame, create a collage/split screen, or restage the shot around them. Keep this clip "
-                "visually identical in person, wardrobe, set, lighting and color grading to the approved master "
-                "and the neighbouring scenes so the whole video is one consistent take. "
-                f"{character_ref_clause}"
-                "Whoever appears in this clip must be exactly the same character as the supplied identity "
-                "reference (or, when no character reference is available, exactly the same person as the earlier "
-                "frames of this story): identical face, bone structure, eyes, skin tone, hairstyle, hair color, "
-                "age, body build, and identical clothing. If image 1 shows the character partly out of frame, "
-                "turned away, or in motion - or not visible at all - keep their exact identity and clothing and "
-                "simply continue their movement naturally into the scene: when they enter or re-enter the frame "
-                "they must be that same person. Never invent, replace, or recast the character with a different "
-                "person, and never change their face, hair, or outfit during the clip."
-                f"{empty_opening_clause}"
-            )
-        elif active_img:
-            character_ref_clause = (
-                "The supplied character reference image is the ONLY source for who the character is. "
-                "Whenever the character is visible - including walking into frame or reappearing after being "
-                "out of shot - render exactly that person from the character reference, never a new invented face. "
-                if has_character_ref
-                else ""
-            )
-            empty_opening_clause = (
-                " EMPTY OPENING FRAME: image 1 shows no person, which is expected. Do not cast anyone from the "
-                "background, reflections, background subjects, or props, and do not invent a stranger. The ONE "
-                "character from the character reference image (identical face, hair, skin tone, body build, and "
-                "clothing, matching the approved master) enters the frame naturally and continues the action. If "
-                "the action keeps the character out of frame, keep the frame free of people - never substitute a "
-                "stand-in."
-                if has_character_ref and is_empty_opening(scene.character_action)
-                else ""
-            )
-            base_prompt = (
-                f"{base_prompt.rstrip()}\n\n"
-                "OPENING-FRAME LOCK: image 1 is the approved scene image and is the EXACT first frame of this clip - "
-                "reproduce its composition, framing, subjects, pose, props, set, lighting and colors unchanged, then "
-                "animate only the requested action from that exact frame. The other supplied images are appearance, "
-                "identity and color anchors only (approved master = same room/lighting/color grading, character = same "
-                "person); do NOT cut to them, blend them into image 1, create a collage/split screen, or restage the "
-                "shot around them. Keep this clip visually identical in person, wardrobe, set, lighting and color "
-                "grading to the approved master and the neighbouring scenes so the whole video is one consistent take. "
-                f"{character_ref_clause}"
-                "Whoever appears in this clip must be exactly the same character as the supplied identity "
-                "reference (or, when no character reference is available, exactly the same person as image 1): "
-                "identical face, bone structure, eyes, skin tone, hairstyle, hair color, age, body build, and "
-                "identical clothing. Never invent, replace, or recast the character with a different person, and "
-                "never change their face, hair, or outfit during the clip."
-                f"{empty_opening_clause}"
-            )
-        # Saved or manually locked prompts may predate the current continuity layer.
-        base_prompt = base_prompt.replace(VIDEO_PROP_CONTINUITY, "").rstrip() + (
-            f"\n\n{VIDEO_PROP_CONTINUITY} "
-            "This rule overrides earlier generic bans on moving or introducing scripted props. "
-            "Keep the cast, wardrobe, set and lighting in one uninterrupted shot."
-        )
-        camera_direction = camera_style_direction(project)
-        if _uses_fixed_video_set(project):
-            base_prompt += (
-                "\n\nFIXED SET GEOMETRY: Use image 1 as the sole source for the camera projection, layout, "
-                "depth ordering and visible inventory. Keep the position, scale and silhouette of every untouched "
-                "static element fixed in the frame, including foreground elements. Never recompose around the subject "
-                "when they move or leave. Keep natural occlusion: a subject passing behind a foreground element stays "
-                "partly or fully hidden without shifting, shrinking or removing that element. Allow only the local "
-                "physical changes caused by the scripted action; preserve the rest of the set and carry the resulting "
-                "state forward. Other references do not supply layout or objects."
-            )
-        if camera_direction:
-            base_prompt += f"\n\nSELECTED CAMERA STYLE (overrides earlier conflicting camera instructions): {camera_direction}"
-        else:
-            base_prompt += " Preserve the camera angle."
         keep_dialogue = (
             "[DEEP_WORK_MODE]" not in (project.global_rules or "")
             and project.voice_mode == "ai_generated"
             and bool((scene.dialogue or "").strip())
         )
+        base_prompt = _build_render_video_prompt(project, scene, has_character_ref, keep_dialogue)
 
         client = Flow2APIClient(
             base_url=runtime.flow2api_base_url,
