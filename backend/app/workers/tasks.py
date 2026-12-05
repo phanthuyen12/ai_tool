@@ -653,6 +653,19 @@ def _uses_fixed_video_set(project: Project) -> bool:
 def _build_render_video_prompt(
     project: Project, scene: Scene, has_character_ref: bool, keep_dialogue: bool, *, continues_previous: bool = False
 ) -> str:
+    pacing = (
+        "Begin the scripted action promptly. Use normal real-time pacing, without slow motion, "
+        "repeated gestures or idle pauses unless scripted. Complete the action naturally before the cut."
+    )
+    props = (
+        "Keep one persistent instance of each person and object. Untouched objects stay put. "
+        "If something is briefly occluded, reveal the same object in the same state when uncovered. "
+        "Move or introduce objects only through the scripted action, without leaving duplicates. "
+        "Using a stationary object does not reposition it: when typing or using a trackpad, keep the laptop base "
+        "planted on the same spot, facing the same direction, with the same shape and lid angle. "
+        "Hands move to the controls; the device does not slide, swivel, bend or change parts. "
+        "Change a hinge or other moving part only when the action explicitly calls for it."
+    )
     cfg = project.timeline_config_json or {}
     single_selfie = (
         cfg.get("camera_style") == "handheld_selfie"
@@ -669,6 +682,7 @@ def _build_render_video_prompt(
         ]
         if (scene.character_action or "").strip():
             parts.append(f"Performance only (does not change cast or setup): {scene.character_action.strip()}")
+        parts.extend((pacing, props))
         if keep_dialogue:
             parts.append(f"The same presenter speaks these exact lines in {project.language} with natural lip sync:\n{scene.dialogue.strip()}")
         else:
@@ -677,7 +691,9 @@ def _build_render_video_prompt(
 
     parts = [
         "Start from image 1. Continue its pose, layout, lighting and object positions in one continuous shot.",
-        "Keep the same cast and wardrobe. Leave untouched objects in place; reuse existing objects and show any scripted changes through visible contact or movement.",
+        "Keep the same cast and wardrobe.",
+        pacing,
+        props,
         camera_style_direction(project) or (
             "Fixed camera. Keep the opening framing." if _uses_fixed_video_set(project)
             else (scene.camera_motion or "Keep the opening framing.")
@@ -911,6 +927,18 @@ def run_scene_video_job(job_id: str) -> None:
         base_prompt = _build_render_video_prompt(
             project, scene, has_character_ref, keep_dialogue, continues_previous=previous_frame_media is not None
         )
+        manual_prompt = db.scalars(select(ScenePrompt).where(
+            ScenePrompt.scene_id == scene.id,
+            ScenePrompt.prompt_type == "video",
+            ScenePrompt.is_active.is_(True),
+            ScenePrompt.is_manual_override.is_(True),
+        )).first()
+        if manual_prompt:
+            layers = manual_prompt.layers_json or {}
+            # Support revisions saved before the dedicated field was introduced.
+            revision = layers.get("revision_request") or (layers.get("scene_description") or "").rpartition("Revision request: ")[2]
+            if revision.strip():
+                base_prompt += f"\n\nLatest user revision (takes priority over conflicting scene directions):\n{revision.strip()}"
 
         client = Flow2APIClient(
             base_url=runtime.flow2api_base_url,

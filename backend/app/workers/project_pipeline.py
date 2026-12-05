@@ -14,6 +14,7 @@ from app.services.generation.continuity import (
     approve_scene_image,
     get_active_scene_image_asset,
     get_active_scene_video_asset,
+    get_previous_scene_last_frame,
 )
 from app.services.provider_config import get_effective_runtime_config
 from app.services.video_editor.composer import aspect_ratio_matches
@@ -239,6 +240,16 @@ def run_project_auto_production(parent_job_id: str) -> None:
                 video_asset = get_active_scene_video_asset(db, scene.id)
                 media = db.get(MediaAsset, video_asset.media_asset_id) if video_asset else None
                 needs_video = video_asset is None or not aspect_ratio_matches(media.width if media else None, media.height if media else None, project.aspect_ratio)
+                if not needs_video:
+                    refs = (video_asset.continuity_metadata_json or {}).get("references_used", [])
+                    if scene.scene_index == 1:
+                        master = get_active_scene_image_asset(db, scene.id)
+                        if master is not None:
+                            needs_video = f"scene_image:{master.media_asset_id}" not in refs
+                    else:
+                        previous_frame, _ = get_previous_scene_last_frame(db, scene)
+                        if previous_frame is not None:
+                            needs_video = f"previous_scene_last_frame:{previous_frame.media_asset_id}" not in refs
             if needs_video:
                 child_id = _new_child_job(project, scene, "scene_video", project.video_model)
                 _run_child(child_id, run_scene_video_job, parent_job_id)

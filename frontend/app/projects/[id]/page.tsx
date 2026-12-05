@@ -126,13 +126,17 @@ export default function ProjectStudioPage() {
     if (!prompt || !suggestion.trim()) return;
     const layers = { ...prompt.layers_json };
     const instruction = `Revision request: ${suggestion.trim()}`;
-    layers.scene_description = [layers.scene_description, instruction].filter(Boolean).join("\n\n");
+    if (kind === "video") {
+      layers.revision_request = suggestion.trim();
+    } else {
+      layers.scene_description = [layers.scene_description, instruction].filter(Boolean).join("\n\n");
+    }
     try {
       await apiFetch(`/scenes/${scene.id}/prompts`, {
         method: "PUT",
         body: JSON.stringify({ prompt_type: kind, layers_json: layers, is_manual_override: true }),
       });
-      await apiFetch(`/scenes/${scene.id}/generate-${kind}`, { method: "POST" });
+      await apiFetch(`/scenes/${scene.id}/generate-${kind}`, { method: "POST", body: JSON.stringify({ force: true }) });
       qc.invalidateQueries({ queryKey: ["scenes", projectId] });
       qc.invalidateQueries({ queryKey: ["jobs", projectId] });
       pushToast({ title: `Đã lưu góp ý và xếp hàng tạo lại ${kind === "image" ? "ảnh" : "video"}`, variant: "info" });

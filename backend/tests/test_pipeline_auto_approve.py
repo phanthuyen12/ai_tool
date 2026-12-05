@@ -94,7 +94,7 @@ def test_pipeline_approves_existing_unapproved_image_before_video(monkeypatch):
     monkeypatch.setattr(
         pipeline,
         "get_active_scene_video_asset",
-        lambda db, sid: _Obj(media_asset_id="vid-1"),
+        lambda db, sid: _Obj(media_asset_id="vid-1", continuity_metadata_json={"references_used": ["scene_image:media-1"]}),
     )
     monkeypatch.setattr(pipeline, "aspect_ratio_matches", lambda w, h, ratio: True)
 

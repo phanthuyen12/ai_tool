@@ -526,6 +526,8 @@ def generate_scene_video(
         .order_by(GenerationJob.created_at.desc())
     ).first()
     if existing_job:
+        if payload.force:
+            raise HTTPException(status_code=409, detail="Cảnh đang có job tạo video. Chờ job hiện tại xong rồi tạo lại để áp dụng góp ý mới.")
         return _job_to_resp(existing_job)
 
     active_img = get_active_scene_image_asset(db, scene.id)

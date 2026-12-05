@@ -80,6 +80,7 @@ class _Proj:
     default_character_id = "char-1"
     default_background_id = None
     timeline_config_json = {}
+    global_rules = ""
 
 
 def test_video_refs_scene_first_with_master_and_character(monkeypatch):
