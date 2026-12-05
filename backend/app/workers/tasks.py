@@ -602,6 +602,16 @@ def build_video_reference_anchors(
     elif active_img is not None and scene_media is not None:
         opening = [(scene_media, "scene_image")]
     opening_id = opening[0][0].id if opening else None
+    cfg = project.timeline_config_json or {}
+    if (
+        opening
+        and cfg.get("camera_style") == "handheld_selfie"
+        and not cfg.get("conversation_mode")
+        and not project.character_schedule_json
+    ):
+        # The composed frame already contains the presenter. A separate portrait
+        # can recast that presenter halfway through an otherwise continuous vlog.
+        return opening
     if has_previous_frame:
         # Drop the scene's own still but keep every other anchor (master, background, char).
         excluded = {opening_id}
@@ -640,7 +650,31 @@ def _uses_fixed_video_set(project: Project) -> bool:
     )
 
 
-def _build_render_video_prompt(project: Project, scene: Scene, has_character_ref: bool, keep_dialogue: bool) -> str:
+def _build_render_video_prompt(
+    project: Project, scene: Scene, has_character_ref: bool, keep_dialogue: bool, *, continues_previous: bool = False
+) -> str:
+    cfg = project.timeline_config_json or {}
+    single_selfie = (
+        cfg.get("camera_style") == "handheld_selfie"
+        and not cfg.get("conversation_mode")
+        and not project.character_schedule_json
+    )
+    if single_selfie:
+        opening = "Image 1 is the previous clip's final frame." if continues_previous else "Image 1 is the approved opening frame."
+        parts = [
+            f"{opening} Animate it as one continuous selfie take with the same single presenter already visible in it.",
+            "Image 1 defines the speaker's identity: preserve the exact face, age, skin tone, hair and outfit across every frame. "
+            "Keep the same seated position, desk, room and lighting. Allow only subtle handheld sway and natural facial movements. "
+            "Do not cast another person, cut away, or restart the shot.",
+        ]
+        if (scene.character_action or "").strip():
+            parts.append(f"Performance only (does not change cast or setup): {scene.character_action.strip()}")
+        if keep_dialogue:
+            parts.append(f"The same presenter speaks these exact lines in {project.language} with natural lip sync:\n{scene.dialogue.strip()}")
+        else:
+            parts.append("No speech or music.")
+        return "\n\n".join(parts)
+
     parts = [
         "Start from image 1. Continue its pose, layout, lighting and object positions in one continuous shot.",
         "Keep the same cast and wardrobe. Leave untouched objects in place; reuse existing objects and show any scripted changes through visible contact or movement.",
@@ -874,7 +908,9 @@ def run_scene_video_job(job_id: str) -> None:
             and project.voice_mode == "ai_generated"
             and bool((scene.dialogue or "").strip())
         )
-        base_prompt = _build_render_video_prompt(project, scene, has_character_ref, keep_dialogue)
+        base_prompt = _build_render_video_prompt(
+            project, scene, has_character_ref, keep_dialogue, continues_previous=previous_frame_media is not None
+        )
 
         client = Flow2APIClient(
             base_url=runtime.flow2api_base_url,
