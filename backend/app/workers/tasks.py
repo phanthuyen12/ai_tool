@@ -945,11 +945,13 @@ def run_scene_video_job(job_id: str) -> None:
         camera_direction = camera_style_direction(project)
         if _uses_fixed_video_set(project):
             base_prompt += (
-                "\n\nFIXED SET GEOMETRY: Use image 1 for the exact camera, desk edges, monitor count, monitor "
-                "shape, placement and screen content, keyboard, door and all untouched objects. Keep their screen "
-                "positions and sizes stable throughout, even when the character leaves. No alternate angle, set "
-                "redesign, additional screens or desk accessories. An explicitly handled prop or chair can move "
-                "only along the visible scripted action. Other references do not supply layout or objects."
+                "\n\nFIXED SET GEOMETRY: Use image 1 as the sole source for the camera projection, layout, "
+                "depth ordering and visible inventory. Keep the position, scale and silhouette of every untouched "
+                "static element fixed in the frame, including foreground elements. Never recompose around the subject "
+                "when they move or leave. Keep natural occlusion: a subject passing behind a foreground element stays "
+                "partly or fully hidden without shifting, shrinking or removing that element. Allow only the local "
+                "physical changes caused by the scripted action; preserve the rest of the set and carry the resulting "
+                "state forward. Other references do not supply layout or objects."
             )
         if camera_direction:
             base_prompt += f"\n\nSELECTED CAMERA STYLE (overrides earlier conflicting camera instructions): {camera_direction}"
