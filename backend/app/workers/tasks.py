@@ -60,6 +60,7 @@ from app.services.prompt_builder.builder import (
     build_image_prompt_layers,
     build_video_prompt_layers,
     camera_style_direction,
+    is_empty_opening,
 )
 from app.services.provider_config import get_effective_runtime_config
 from app.services.video_editor.composer import (
@@ -605,12 +606,13 @@ def build_video_reference_anchors(
     cfg = project.timeline_config_json or {}
     if (
         opening
-        and cfg.get("camera_style") == "handheld_selfie"
+        and (cfg.get("camera_style") == "handheld_selfie" or _uses_fixed_video_set(project))
         and not cfg.get("conversation_mode")
         and not project.character_schedule_json
+        and not is_empty_opening(scene.character_action)
     ):
-        # The composed frame already contains the presenter. A separate portrait
-        # can recast that presenter halfway through an otherwise continuous vlog.
+        # Animate the composed inventory. Secondary stills can reintroduce a prop
+        # at its old location even when image 1 already shows it after the move.
         return opening
     if has_previous_frame:
         # Drop the scene's own still but keep every other anchor (master, background, char).
@@ -660,7 +662,9 @@ def _build_render_video_prompt(
     props = (
         "Keep one persistent instance of each person and object. Untouched objects stay put. "
         "If something is briefly occluded, reveal the same object in the same state when uncovered. "
-        "Move or introduce objects only through the scripted action, without leaving duplicates. "
+        "Reuse the specific object already present when the script refers to it. Only introduce a new object "
+        "if the action explicitly brings it into the shot; a mention or a reach is not an introduction. "
+        "When an object moves, show its path and leave its previous location empty. "
         "Using a stationary object does not reposition it: when typing or using a trackpad, keep the laptop base "
         "planted on the same spot, facing the same direction, with the same shape and lid angle. "
         "Hands move to the controls; the device does not slide, swivel, bend or change parts. "
